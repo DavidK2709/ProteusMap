@@ -1,0 +1,6 @@
+tools/.cache/
+__pycache__/
+*.pyc
+.venv/
+venv/
+tools/i18n/*.missing.*.txt
