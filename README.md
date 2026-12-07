@@ -12,7 +12,7 @@ The map and its 164 markers come from the [Subnautica 2 Wiki](https://wiki.subna
 ## Features
 
 - **Minimap** in a screen corner that follows the player, with markers and a heading arrow.
-- **World map** (`M`) with zoom, panning, biome names and hover tooltips for every marker.
+- **World map** (`M`) with zoom, dragging with the mouse, biome names and hover tooltips for every marker.
 - **Legend** with 15 categories in 8 groups. Click a row to toggle a category, or a group header to toggle the whole group.
 - **Other players** in multiplayer as coloured arrows with their names. The mod only needs to be installed on your side.
 - **English and German**, following the game language (or set in `config.lua`).
@@ -54,6 +54,7 @@ Disable other map mods to avoid two maps on screen.
 | `H` | Show / hide the minimap |
 | Mouse wheel | Zoom the world map at the mouse pointer |
 | `+` / `-` (also on the numpad) | Zoom the active map |
+| Hold left mouse button + drag | Move the world map |
 | Arrow keys | Pan the world map |
 | `C` | Centre the world map on the player |
 | Left click | Toggle a category in the legend |

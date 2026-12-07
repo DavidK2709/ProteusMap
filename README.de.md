@@ -12,7 +12,7 @@ Die Karte und ihre 164 Marker stammen aus dem [Subnautica-2-Wiki](https://wiki.s
 ## Funktionen
 
 - **Minimap** in einer Bildschirmecke, die dir folgt, mit Markern und Blickrichtungspfeil.
-- **Weltkarte** (`M`) mit Zoom, Verschieben, Biomnamen und Tooltips zu jedem Marker.
+- **Weltkarte** (`M`) mit Zoom, Verschieben per Maus, Biomnamen und Tooltips zu jedem Marker.
 - **Legende** mit 15 Kategorien in 8 Gruppen. Ein Klick auf eine Zeile blendet die Kategorie ein oder aus, ein Klick auf die Gruppenüberschrift die ganze Gruppe.
 - **Mitspieler** im Mehrspielermodus als farbige Pfeile mit Namen. Die Mod muss nur bei dir installiert sein.
 - **Deutsch und Englisch**, passend zur Spielsprache (oder fest in `config.lua`).
@@ -54,6 +54,7 @@ Deaktiviere andere Karten-Mods, sonst liegen zwei Karten auf dem Bildschirm.
 | `H` | Minimap ein- / ausblenden |
 | Mausrad | Weltkarte zum Mauszeiger hin zoomen |
 | `+` / `-` (auch auf dem Ziffernblock) | Aktive Karte zoomen |
+| Linke Maustaste halten + ziehen | Weltkarte verschieben |
 | Pfeiltasten | Weltkarte verschieben |
 | `C` | Weltkarte auf dich zentrieren |
 | Linksklick | Kategorie in der Legende umschalten |

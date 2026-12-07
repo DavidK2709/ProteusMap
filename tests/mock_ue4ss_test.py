@@ -113,10 +113,10 @@ class Widget(Obj):
     def RemoveFromParent(self, *_):
         self.valid_flag = False
 
-    # ScrollBox (the wheel catcher)
+    # ScrollBox > Button (the mouse catcher)
     def AddChild(self, *args):
         child = args[-1]
-        if self.kind != "ScrollBox":
+        if self.kind not in ("ScrollBox", "Button"):
             return None
         child.slot = Slot(child)
         self.children.append(child)
@@ -127,6 +127,9 @@ class Widget(Obj):
 
     def SetScrollOffset(self, *args):
         self.scroll = args[-1]
+
+    def IsPressed(self, *_):
+        return self.__dict__.get("pressed", False)
 
 
 class Texture(Obj):
@@ -421,6 +424,34 @@ check(abs(map_image.slot.size[0] / width_before - 1.25) < 0.001, "mouse wheel zo
 scroll(2); tick(2)
 check(abs(map_image.slot.size[0] / width_before - 1.953125) < 0.001, "two notches between ticks zoom two steps")
 scroll(-2); tick(2)
+
+# --- drag: the grabbed map point stays under the mouse
+drag_button = wheel_catcher().children[0]
+check(drag_button.kind == "Button", "drag button inside the wheel catcher")
+mouse["x"], mouse["y"] = 1000.0, 600.0
+grabbed = map_point_under_mouse()
+drag_button.pressed = True
+tick(1)
+mouse["x"], mouse["y"] = 1150.0, 680.0
+tick(2)
+now = map_point_under_mouse()
+check(abs(now[0] - grabbed[0]) < 1 and abs(now[1] - grabbed[1]) < 1,
+      f"dragging moves the map with the mouse ({grabbed[0]:.0f},{grabbed[1]:.0f} -> {now[0]:.0f},{now[1]:.0f})")
+drag_button.pressed = False
+tick(1)
+offset_after = content.translation
+mouse["x"], mouse["y"] = 900.0, 500.0
+tick(2)
+check(content.translation == offset_after, "map stays put after releasing the button")
+lx, ly = wreck_rows[0].slot.pos
+mouse["x"], mouse["y"] = lx + 5, ly + 5
+drag_button.pressed = True
+tick(1)
+mouse["x"], mouse["y"] = lx + 200, ly + 100
+tick(2)
+check(content.translation == offset_after, "a press on the legend does not drag")
+drag_button.pressed = False
+tick(1)
 press("RIGHT_ARROW"); tick(1)
 press("C"); tick(1)
 press("M"); tick(2)

@@ -30,6 +30,7 @@ local restoreInputAt = nil
 local wheelBase, wheelStep = nil, nil   -- wheel catcher: confirmed resting offset, smallest step seen
 local WHEEL_MAX_STEPS = 4
 local WHEEL_SANE = 2000                 -- larger jumps are layout resets, not the wheel
+local drag = nil                        -- while the left button is held: start mouse + start centre
 local applied = {}         -- last values pushed to render transforms
 local hovered = nil
 local tooltipShown = false
@@ -104,9 +105,10 @@ local function attach()
         ue.show(built.tooltip, false)
 
         legend.build(canvas, outer, pixel)
-        if Config.LargeMap.MouseWheelZoom ~= false then
-            built.wheel = ue.newWheelCatcher(canvas, outer, 5)
-            if not built.wheel then util.log("Info", "wheel catcher unavailable, wheel zoom falls back to polling") end
+        if Config.LargeMap.MouseWheelZoom ~= false or Config.LargeMap.MouseDrag ~= false then
+            built.wheel, built.dragButton = ue.newMouseCatcher(canvas, outer, 5)
+            if not built.wheel then util.log("Info", "mouse catcher unavailable, wheel zoom falls back to polling") end
+            if built.wheel and not built.dragButton then util.log("Info", "drag button unavailable, map dragging is off") end
         end
         ue.show(canvas, false)
         built.canvasShown = false
@@ -385,6 +387,26 @@ local function readWheel()
     M.zoom(moved < 0 and 1 or -1, true, steps)   -- scrolling up moves the offset towards 0
 end
 
+-- Dragging the world map: the map point grabbed at the press stays under the mouse. A press on the
+-- legend or outside the map does not drag.
+local function updateDrag()
+    if not w.dragButton or Config.LargeMap.MouseDrag == false or not ue.isPressed(w.dragButton) then
+        drag = nil
+        return
+    end
+    local mx, my = ue.mousePosition()
+    if not mx then return end
+    if not drag then
+        local inside = mx >= layout.x and mx <= layout.x + layout.w and my >= layout.y and my <= layout.y + layout.h
+        drag = { blocked = not inside or legend.contains(mx, my), x = mx, y = my, cx = center.x, cy = center.y }
+        return
+    end
+    if drag.blocked then return end
+    center.x = drag.cx - (mx - drag.x) / layout.scale
+    center.y = drag.cy - (my - drag.y) / layout.scale
+    clampCenter()
+end
+
 function M.tick(now)
     clock = now
     restoreInputMode(now)
@@ -423,6 +445,7 @@ function M.tick(now)
         center = { x = px, y = py }
         clampCenter()
     end
+    if layout.large then updateDrag() end
     setCanvasShown(true)
 
     local ox, oy = contentOffset(layout, layout.large and center.x or px, layout.large and center.y or py)
@@ -481,6 +504,7 @@ function M.setLargeOpen(open)
         ue.setCursorVisible(previousCursor == true)
         if inputModeSet then restoreInputAt = clock + INPUT_RESTORE_DELAY end
         inputModeSet = false
+        drag = nil
         if w then hideTooltip() end
     end
     needLayout = true
@@ -511,6 +535,7 @@ function M.zoom(direction, atMouse, steps)
         local before = zoom.large
         zoom.large = util.clamp(zoom.large * factor, 1, Config.LargeMap.ZoomMax)
         if zoom.large == before then return end
+        drag = nil   -- a running drag restarts from the new scale
         if layout and center then
             layout = computeLayout()
             if anchorX then
@@ -538,7 +563,7 @@ function M.pan(dx, dy)
 end
 
 function M.centerOnPlayer()
-    if M.largeOpen then center = nil end
+    if M.largeOpen then center, drag = nil, nil end
 end
 
 function M.click()
@@ -555,7 +580,7 @@ function M.detach()
     if w and ue.valid(w.canvas) then
         ue.try("RemoveFromParent", function() w.canvas:RemoveFromParent() end)
     end
-    w, layout, hovered = nil, nil, nil
+    w, layout, hovered, drag = nil, nil, nil, nil
     tooltipShown = false
     needLayout = true
     nextAttachAt = 0

@@ -46,6 +46,7 @@ return {
         PauseInMultiplayer = false, -- a session with only you in it counts as single player
         BlockGameInput = true,      -- free the mouse at once, stop mouse look, movement and hotbar; when not paused also clicks and keys
         MouseWheelZoom = true,      -- the mouse wheel zooms the map and no longer reaches the game (hotbar)
+        MouseDrag = true,           -- hold the left mouse button on the map and drag to move it
         DimOpacity = 0.6,
         ShowLegend = true,
     },

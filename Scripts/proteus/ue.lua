@@ -196,10 +196,13 @@ function M.show(widget, visible, childrenHittable)
     widget:SetVisibility(visible and shown or VISIBILITY_HIDDEN)
 end
 
--- Invisible ScrollBox over the whole screen while the world map is open. Slate hands it the mouse
--- wheel before the game sees it, so the wheel no longer switches the hotbar; the map reads how far
--- it was scrolled and puts it back to the middle.
-function M.newWheelCatcher(parent, outer, zOrder)
+-- Invisible mouse catcher over the whole screen while the world map is open:
+--   ScrollBox > Button > Spacer
+-- Slate hands the ScrollBox the mouse wheel before the game sees it, so the wheel no longer switches
+-- the hotbar; the map reads how far it was scrolled and puts it back to the middle. The Button takes
+-- the left mouse button: IsPressed() tells while it is held (dragging the map), and it keeps the
+-- mouse captured until release. Returns box, button (button nil if it could not be built).
+function M.newMouseCatcher(parent, outer, zOrder)
     local box = M.newWidget("ScrollBox", outer)
     local spacer = M.newWidget("Spacer", outer)
     if not box or not spacer then return nil end
@@ -207,7 +210,15 @@ function M.newWheelCatcher(parent, outer, zOrder)
     if not slot then return nil end
     M.fill(slot, zOrder)
     try("Spacer SetSize", function() spacer:SetSize({ X = 1, Y = WHEEL_CONTENT }) return true end)
-    if not M.valid(try("ScrollBox AddChild", function() return box:AddChild(spacer) end)) then
+
+    local button = M.newWidget("Button", outer)
+    if button and M.valid(try("Button AddChild", function() return button:AddChild(spacer) end)) then
+        try("Button SetRenderOpacity", function() button:SetRenderOpacity(0) return true end)
+        try("Button IsFocusable", function() button.IsFocusable = false end)
+    else
+        button = nil
+    end
+    if not M.valid(try("ScrollBox AddChild", function() return box:AddChild(button or spacer) end)) then
         try("RemoveFromParent", function() box:RemoveFromParent() end)
         return nil
     end
@@ -217,7 +228,11 @@ function M.newWheelCatcher(parent, outer, zOrder)
     try("SetWheelScrollMultiplier", function() box:SetWheelScrollMultiplier(1) return true end)
     try("bAllowRightClickDragScrolling", function() box.bAllowRightClickDragScrolling = false end)
     box:SetVisibility(VISIBILITY_HIDDEN)
-    return box
+    return box, button
+end
+
+function M.isPressed(button)
+    return try("IsPressed", function() return button:IsPressed() end) == true
 end
 
 function M.setWheelCatcherActive(box, active)
