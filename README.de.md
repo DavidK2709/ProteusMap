@@ -60,7 +60,7 @@ Deaktiviere andere Karten-Mods, sonst liegen zwei Karten auf dem Bildschirm.
 | Linksklick | Kategorie in der Legende umschalten |
 | `Esc` | Weltkarte schließen |
 
-Alle Tasten lassen sich in `Scripts/config.lua` ändern.
+Alle Tasten lassen sich in `Scripts/config.lua` ändern. Solange ein Spielmenü, das Pausemenü oder ein Textfeld (z. B. Spind umbenennen) offen ist, tun die Kartentasten nichts (`IgnoreKeysInMenus`).
 
 ## Einstellungen
 

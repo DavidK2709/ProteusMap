@@ -510,6 +510,18 @@ function M.setLargeOpen(open)
     needLayout = true
 end
 
+-- While a game menu, the pause menu or a text field (renaming lockers or signals) is open, the
+-- game shows the mouse cursor or is paused; map hotkeys then belong to the game. On our own open
+-- map they always work.
+function M.hotkeysAllowed()
+    if M.largeOpen or Config.IgnoreKeysInMenus == false then return true end
+    if ue.isCursorVisible() or ue.isPaused() then
+        util.log("Verbose", "hotkey ignored: a game menu or text field is open")
+        return false
+    end
+    return true
+end
+
 function M.toggleMinimap()
     M.minimapVisible = not M.minimapVisible
     catalog.set("minimap.visible", M.minimapVisible)

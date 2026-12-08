@@ -47,20 +47,28 @@ local function bind(label, binding, fn)
     end
 end
 
+-- Map hotkeys act only in normal gameplay or on the open world map, never while a game menu or a
+-- text field (renaming lockers or signals) has the keyboard.
+local function hotkey(fn)
+    return function()
+        if view.hotkeysAllowed() then fn() end
+    end
+end
+
 local keys = Config.Keys
-bind("LargeMap", keys.LargeMap, function()
+bind("LargeMap", keys.LargeMap, hotkey(function()
     if view.largeOpen or ue.isGameplayWorld() then view.setLargeOpen(not view.largeOpen) end
-end)
-bind("Minimap", keys.Minimap, view.toggleMinimap)
-bind("ZoomIn", keys.ZoomIn, function() view.zoom(1) end)
-bind("ZoomOut", keys.ZoomOut, function() view.zoom(-1) end)
-bind("ZoomInAlt", keys.ZoomInAlt, function() view.zoom(1) end)
-bind("ZoomOutAlt", keys.ZoomOutAlt, function() view.zoom(-1) end)
-bind("PanUp", keys.PanUp, function() view.pan(0, -1) end)
-bind("PanDown", keys.PanDown, function() view.pan(0, 1) end)
-bind("PanLeft", keys.PanLeft, function() view.pan(-1, 0) end)
-bind("PanRight", keys.PanRight, function() view.pan(1, 0) end)
-bind("CenterOnPlayer", keys.CenterOnPlayer, view.centerOnPlayer)
+end))
+bind("Minimap", keys.Minimap, hotkey(view.toggleMinimap))
+bind("ZoomIn", keys.ZoomIn, hotkey(function() view.zoom(1) end))
+bind("ZoomOut", keys.ZoomOut, hotkey(function() view.zoom(-1) end))
+bind("ZoomInAlt", keys.ZoomInAlt, hotkey(function() view.zoom(1) end))
+bind("ZoomOutAlt", keys.ZoomOutAlt, hotkey(function() view.zoom(-1) end))
+bind("PanUp", keys.PanUp, hotkey(function() view.pan(0, -1) end))
+bind("PanDown", keys.PanDown, hotkey(function() view.pan(0, 1) end))
+bind("PanLeft", keys.PanLeft, hotkey(function() view.pan(-1, 0) end))
+bind("PanRight", keys.PanRight, hotkey(function() view.pan(1, 0) end))
+bind("CenterOnPlayer", keys.CenterOnPlayer, hotkey(view.centerOnPlayer))
 bind("Close", { Key = "ESCAPE" }, function() view.setLargeOpen(false) end)
 bind("Click", { Key = "LEFT_MOUSE_BUTTON" }, view.click)
 
@@ -74,12 +82,26 @@ local tick = guarded("tick", function()
     view.tick(clock)
 end)
 
--- One loop only. The mouse wheel is read in this tick as well (see view.readWheel); an extra
--- per-frame game-thread loop (LoopInGameThreadAfterFrames) is the suspected cause of a UE4SS 4.0
--- crash ("Ref was not function"), so it is not used.
-LoopAsync(intervalMs, function()
-    ExecuteInGameThread(tick)
-    return false
-end)
+-- One loop, and on the game thread where UE4SS offers it. LoopAsync runs its callback on a thread
+-- of its own while our key and hook callbacks run on the game thread, both in the same Lua state;
+-- at 30 calls a second that eventually corrupted the state (base globals like pcall turned nil,
+-- "Ref was not function", then a crash a minute later). The mouse wheel is read in this tick too.
+local function startLoop()
+    if LoopInGameThreadWithDelay then
+        local ok, err = pcall(LoopInGameThreadWithDelay, intervalMs, tick)
+        if ok then
+            util.log("Info", "update loop on the game thread")
+            return
+        end
+        util.log("Warning", "LoopInGameThreadWithDelay failed (%s), using LoopAsync", tostring(err))
+    else
+        util.log("Info", "UE4SS without LoopInGameThreadWithDelay, using LoopAsync")
+    end
+    LoopAsync(intervalMs, function()
+        ExecuteInGameThread(tick)
+        return false
+    end)
+end
+startLoop()
 
 util.log("Info", "loaded (M: world map, H: minimap, mouse wheel / + / -: zoom)")

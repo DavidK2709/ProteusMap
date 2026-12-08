@@ -350,6 +350,12 @@ function M.setPaused(paused)
     return try("SetGamePaused", function() return statics:SetGamePaused(world, paused) end) ~= nil
 end
 
+function M.isPaused()
+    local world, statics = M.world(), default("/Script/Engine.Default__GameplayStatics")
+    if not world or not M.valid(statics) then return false end
+    return try("IsGamePaused", function() return statics:IsGamePaused(world) end) == true
+end
+
 function M.setCursorVisible(visible)
     local controller = UEHelpers.GetPlayerController()
     if not M.valid(controller) then return nil end

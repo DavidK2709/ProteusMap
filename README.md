@@ -60,7 +60,7 @@ Disable other map mods to avoid two maps on screen.
 | Left click | Toggle a category in the legend |
 | `Esc` | Close the world map |
 
-You can change every key in `Scripts/config.lua`.
+You can change every key in `Scripts/config.lua`. While a game menu, the pause menu or a text field (e.g. renaming a locker) is open, the map keys do nothing (`IgnoreKeysInMenus`).
 
 ## Configuration
 

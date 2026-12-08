@@ -233,6 +233,9 @@ class Statics(Obj):
         paused["value"] = args[-1]
         return True
 
+    def IsGamePaused(self, *_):
+        return paused["value"]
+
 
 libs = {
     "/Script/Engine.Default__KismetRenderingLibrary": RenderLib("RenderLib"),
@@ -272,7 +275,9 @@ def register_key(key, a, b=None):
 g.RegisterKeyBind = register_key
 g.RegisterHook = lambda name, fn: hooks.__setitem__(name, fn)
 g.RegisterLoadMapPostHook = lambda fn: hooks.__setitem__("LoadMap", fn)
-g.LoopAsync = lambda ms, fn: loops.append(fn)
+async_loops = []
+g.LoopAsync = lambda ms, fn: async_loops.append(fn)
+g.LoopInGameThreadWithDelay = lambda ms, fn: loops.append(fn) or 1
 g.ExecuteInGameThread = lambda fn: fn()
 g.FName = lambda name: name
 g.pylog = lambda s: log_lines.append(s)
@@ -353,6 +358,7 @@ tick(40)
 if os.environ.get("HDEBUG"):
     print("\n".join(log_lines[-30:]))
 canvas = layers.children[0] if layers.children else None
+check(len(loops) == 1 and not async_loops, "update loop runs on the game thread (no LoopAsync)")
 check(canvas is not None and canvas.visibility == 4, "overlay attached and shown, children hit-testable")
 mini = canvas.children[2]  # dim, frame, viewport
 check(mini.slot.size == (280, 280), f"minimap size {mini.slot.size}")
@@ -465,6 +471,19 @@ check(mini.slot.size == (280, 280), f"back to minimap layout {mini.slot.size} {m
 
 press("ADD"); tick(1)
 check("minimap.zoom=5.000" in open(os.path.join(state_dir, "Subnautica2", "Saved", "ProteusMap.cfg")).read(), "minimap zoom persisted")
+
+# --- a game menu or text field has the keyboard: map keys stay out of it
+controller.props["bShowMouseCursor"] = True
+press("M"); tick(2)
+check(paused["value"] is False and mini.slot.size == (280, 280), "M ignored while a game menu shows the cursor")
+press("H"); tick(1)
+check(layers.children[0].visibility == 4, "H ignored while a game menu shows the cursor")
+controller.props["bShowMouseCursor"] = False
+paused["value"] = True
+press("M"); tick(2)
+check(mini.slot.size == (280, 280), "M ignored while the game's pause menu has paused the game")
+paused["value"] = False
+tick(1)
 
 # --- other players (minimap): Buddy is 10000 units (250 map px) east of us
 own_arrow = player

@@ -5,6 +5,7 @@ return {
     UpdateIntervalMs = 33,          -- player marker refresh; 33 ms is about 30 updates per second
     LogLevel = "Info",              -- Off, Error, Warning, Info, Verbose
     Language = "auto",              -- auto (game language), en, de
+    IgnoreKeysInMenus = true,       -- map keys do nothing while a game menu, the pause menu or a text field is open
 
     Keys = {
         LargeMap       = { Key = "M" },
