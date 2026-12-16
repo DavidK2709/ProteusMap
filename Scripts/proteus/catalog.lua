@@ -1,27 +1,106 @@
+--- Map data and settings: loads the generated data files, links markers to their categories,
+--- switches labels and tooltips between languages and keeps the persistent state (legend choices,
+--- minimap zoom and visibility).
 local util = require("proteus.util")
 
+---@class LocalizedImage Pre-rendered text image for one language.
+---@field path string Path relative to the Scripts folder.
+---@field w number Width in Slate units.
+---@field h number Height in Slate units.
+
+---@alias Localized table<string, LocalizedImage> Images by language code; `en` is always present.
+
+---@class MapInfo Contents of data/map.lua.
+---@field image string Path of the map image.
+---@field width integer Map image width in pixels.
+---@field height integer Map image height in pixels.
+---@field originX number World X at map pixel 0.
+---@field originY number World Y at map pixel 0.
+---@field unitsPerPixel number World units per map pixel.
+
+---@class Group A legend heading with its categories.
+---@field key string
+---@field title string English title.
+---@field labels Localized
+---@field categories Category[] Filled by `load`.
+---@field label string Label image path in the active language.
+---@field labelW number
+---@field labelH number
+
+---@class Category A marker type with its own legend row.
+---@field key string
+---@field title string English title.
+---@field group string Key of the owning group.
+---@field icon string Pin image path.
+---@field default boolean Shown when the player has not chosen yet.
+---@field labels Localized
+---@field visible boolean Current legend choice.
+---@field points Point[] Markers of this category.
+---@field label string Label image path in the active language.
+---@field labelW number
+---@field labelH number
+
+---@class Point A map marker.
+---@field id string
+---@field category Category Replaced from the category key by `load`.
+---@field x number Map pixel X.
+---@field y number Map pixel Y.
+---@field title string English title.
+---@field tooltips Localized
+---@field tooltip string Tooltip image path in the active language.
+---@field tooltipW number
+---@field tooltipH number
+
+---@class Biome A biome name label.
+---@field name string English name.
+---@field x number Map pixel X of the label centre.
+---@field y number Map pixel Y of the label centre.
+---@field labels Localized
+---@field label string Label image path in the active language.
+---@field labelW number
+---@field labelH number
+
+---@class proteus.catalog
+---@field map MapInfo|nil data/map.lua
+---@field groups Group[] Legend order; groups without categories are left out.
+---@field categories Category[] Legend order.
+---@field byKey table<string, Category>
+---@field points Point[] Every marker.
+---@field biomes Biome[]
+---@field font table|nil Bitmap font table from assets/catalog.lua (see proteus.text).
+---@field languages string[] Language codes the data was rendered in.
+---@field lang string Active language code.
+---@field languageApplied boolean|nil
+---@field pinAspect number Pin height divided by pin width.
 local M = {
-    map = nil,         -- data/map.lua
-    groups = {},       -- ordered; each holds its categories
-    categories = {},   -- ordered as in the legend
+    map = nil,
+    groups = {},
+    categories = {},
     byKey = {},
-    points = {},       -- every marker, each with .category (table)
+    points = {},
     biomes = {},
-    font = nil,        -- bitmap font table (assets/catalog.lua)
+    font = nil,
     languages = { "en" },
     lang = "en",
     pinAspect = 84 / 64,
 }
 
+---@type table<string, string>
 local state = {}
+---@type table<string, table<string, string>> UI strings by language, then key.
 local strings = {}
 
+---@param value string|nil State file value ("1" or "0").
+---@param fallback boolean|nil
+---@return boolean|nil
 local function flag(value, fallback)
     if value == "1" then return true end
     if value == "0" then return false end
     return fallback
 end
 
+--- Loads the catalog, map, markers, biomes and the persistent state, and applies English.
+---@return boolean ok false when the catalog or the map data is missing (the mod then stays off).
 function M.load()
     local catalog = util.loadTable("assets/catalog.lua")
     M.map = util.loadTable("data/map.lua")
@@ -73,12 +152,18 @@ function M.load()
     return true
 end
 
--- Picks one entry of a { en = {path, w, h}, de = ... } table.
+--- Picks the entry for one language, falling back to English.
+---@param localized Localized|nil
+---@param lang string
+---@return LocalizedImage|nil
 local function pick(localized, lang)
     if type(localized) ~= "table" then return nil end
     return localized[lang] or localized.en
 end
 
+---@param record Group|Category|Biome Receives `label`, `labelW` and `labelH`.
+---@param localized Localized|nil
+---@param lang string
 local function applyLabel(record, localized, lang)
     local entry = pick(localized, lang)
     if entry then
@@ -86,7 +171,9 @@ local function applyLabel(record, localized, lang)
     end
 end
 
--- Points every label and tooltip at the given language; unknown languages fall back to English.
+--- Points every label and tooltip at the given language.
+---@param lang string Language code; one the data was not rendered in falls back to English.
+---@return string lang The language actually applied.
 function M.applyLanguage(lang)
     local supported = false
     for _, code in ipairs(M.languages) do
@@ -108,7 +195,10 @@ function M.applyLanguage(lang)
     return lang
 end
 
--- UI string in the active language, formatted like string.format.
+--- UI string in the active language (English, then the key itself as fallback).
+---@param key string
+---@param ... any Arguments for `string.format`; without them the string is returned as is.
+---@return string
 function M.text(key, ...)
     local table_ = strings[M.lang] or strings.en or {}
     local value = table_[key] or (strings.en and strings.en[key]) or key
@@ -119,25 +209,37 @@ function M.text(key, ...)
     return value
 end
 
+--- Converts a world position to map pixels.
+---@param x number World X.
+---@param y number World Y.
+---@return number px, number py
 function M.worldToMap(x, y)
     local map = M.map
     return (x - map.originX) / map.unitsPerPixel, (y - map.originY) / map.unitsPerPixel
 end
 
+---@param key string Category key.
+---@return boolean visible false for unknown keys.
 function M.isVisible(key)
     local category = M.byKey[key]
     return category ~= nil and category.visible
 end
 
+---@return boolean
 function M.biomesVisible()
     return M.isVisible("biomes")
 end
 
+--- Shows or hides a category and records the choice (written on the next `save`).
+---@param category Category
+---@param visible boolean
 function M.setVisible(category, visible)
     category.visible = visible
     state["category." .. category.key] = visible and "1" or "0"
 end
 
+--- Shows every category of the group if any is hidden, otherwise hides them all.
+---@param group Group
 function M.toggleGroup(group)
     local anyHidden = false
     for _, category in ipairs(group.categories) do
@@ -148,19 +250,29 @@ function M.toggleGroup(group)
     end
 end
 
+---@param key string State key.
+---@param fallback number
+---@return number
 function M.getNumber(key, fallback)
     return tonumber(state[key]) or fallback
 end
 
+---@param key string State key.
+---@param fallback boolean
+---@return boolean
 function M.getFlag(key, fallback)
     return flag(state[key], fallback)
 end
 
+--- Records a state value; booleans are stored as "1" / "0". Written on the next `save`.
+---@param key string
+---@param value any
 function M.set(key, value)
     if type(value) == "boolean" then value = value and "1" or "0" end
     state[key] = tostring(value)
 end
 
+--- Writes the state file.
 function M.save()
     util.writeState(state)
 end

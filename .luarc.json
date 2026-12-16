@@ -1,0 +1,23 @@
+{
+    "$schema": "https://raw.githubusercontent.com/LuaLS/vscode-lua/master/setting/schema.json",
+    "runtime.version": "Lua 5.4",
+    "runtime.path": ["Scripts/?.lua", "?.lua"],
+    "workspace.library": ["../shared"],
+    "workspace.ignoreDir": ["tools/.cache", "Scripts/data", "Scripts/assets"],
+    "diagnostics.globals": [
+        "CreateInvalidObject",
+        "ExecuteInGameThread",
+        "FindAllOf",
+        "FindFirstOf",
+        "FName",
+        "Key",
+        "LoopAsync",
+        "LoopInGameThreadWithDelay",
+        "ModifierKey",
+        "RegisterHook",
+        "RegisterKeyBind",
+        "RegisterLoadMapPostHook",
+        "StaticConstructObject",
+        "StaticFindObject"
+    ]
+}

@@ -81,7 +81,6 @@ return {
         },
     },
 
-
     Style = {
         Border = { R = 0.35, G = 0.75, B = 0.85, A = 0.9 },
         BorderThickness = 2,

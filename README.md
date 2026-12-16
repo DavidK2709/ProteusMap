@@ -130,6 +130,8 @@ Each tick moves just two render transforms (the map content and the player arrow
 
 Run the tests with `python tests/mock_ue4ss_test.py`. They load `main.lua` against a mocked UE4SS API and check the attach, layout, legend, tooltip, pause, persistence, zoom (keys and mouse wheel), input mode, language, other players and level-change flows.
 
+The Lua code is documented with [LuaCATS](https://luals.github.io/wiki/annotations/) annotations (`---@param`, `---@return`, `---@class`). With the [Lua extension](https://marketplace.visualstudio.com/items?itemName=sumneko.lua) for VS Code they show up as hover help and type checks; `.luarc.json` tells it about Lua 5.4, the UE4SS globals and `UEHelpers`.
+
 ## Credits and licenses
 
 - **Code, build tools and `Scripts/assets/`:** [MIT](LICENSE)

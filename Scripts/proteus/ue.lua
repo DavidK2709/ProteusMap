@@ -1,8 +1,30 @@
--- Engine boundary: every UObject call goes through here and is guarded, so a changed
--- game build degrades to log lines instead of a broken Lua state.
+--- Engine boundary: every UObject call of the mod goes through this module and is guarded, so a
+--- changed game build degrades to log lines instead of a broken Lua state.
+---
+--- Lifetime rule: no game object (controller, pawns, player states, the game's widgets) is kept
+--- from one tick to the next. UE4SS's IsValid can call a freed object valid once its slot in the
+--- object array is reused, and a call on it crashes inside UE4SS. Players and pawns are read fresh
+--- from engine fields, which the engine clears itself. Only default objects (never freed), native
+--- classes and the textures held by the texture keeper are cached.
+---
+--- Sizes and positions are in Slate units (pixels divided by the DPI scale), like widget layout.
 local UEHelpers = require("UEHelpers")
 local util = require("proteus.util")
 
+---@class LinearColor FLinearColor as a Lua table; components 0..1.
+---@field R number
+---@field G number
+---@field B number
+---@field A number
+
+---@class OtherPlayerInfo One other player, read now. Plain data only.
+---@field key string Address of the PlayerState.
+---@field name string|nil Player name; nil when names were not requested.
+---@field x number|nil World X; nil while the pawn is not replicated to us (out of range).
+---@field y number|nil World Y.
+---@field yaw number|nil Heading in degrees.
+
+---@class proteus.ue
 local M = {}
 
 local VISIBILITY_VISIBLE = 0      -- ESlateVisibility::Visible: drawn and hit-testable
@@ -12,26 +34,42 @@ local VISIBILITY_SELF_ONLY = 4    -- ESlateVisibility::SelfHitTestInvisible: chi
 local SCROLLBAR_COLLAPSED = 1     -- ESlateVisibility::Collapsed
 local CONSUME_WHEEL_ALWAYS = 1    -- EConsumeMouseWheel::Always
 local WHEEL_CONTENT = 100000      -- height of the wheel catcher's invisible content
+--- Resting scroll offset of the wheel catcher; it is put back here after every read.
 M.WHEEL_CENTER = WHEEL_CONTENT / 2
-local CLIP_TO_BOUNDS = 1     -- EWidgetClipping::ClipToBounds
+local CLIP_TO_BOUNDS = 1          -- EWidgetClipping::ClipToBounds
+local EMOUSELOCK_DONOTLOCK = 0    -- EMouseLockMode::DoNotLock
 
+---@type table<string, userdata> Default objects by path.
 local defaults = {}
+---@type table<string, userdata> UMG classes by name.
 local classes = {}
+---@type table<string, userdata> Imported textures by relative path, alive while the keeper holds them.
 local textures = {}
-local cachedController, cachedPawn = nil, nil
-local refreshPawnAt = 0
+local keeper, keeperOuter = nil, nil
+---@type { controller: userdata|false|nil, world: userdata|false|nil }|nil Lookups of the running `batch`.
+local cache = nil
 
+---@param object userdata
+---@return boolean
 local function callIsValid(object)
     return object:IsValid()
 end
 
--- Field reads can yield non-UObject userdata (structs, arrays, functions); those are never valid.
+--- Whether a value is a valid UObject. Field reads can yield non-UObject userdata (structs,
+--- arrays, functions); those are never valid.
+---@param object any
+---@return boolean
 function M.valid(object)
     if type(object) ~= "userdata" then return false end
     local ok, result = pcall(callIsValid, object)
     return ok and result == true
 end
 
+--- Calls `fn(...)` protected; a failure is logged at Verbose level.
+---@param label string Name for the log line.
+---@param fn function
+---@param ... any Arguments for `fn`.
+---@return any result The first result of `fn`, or nil on failure.
 local function try(label, fn, ...)
     local ok, result = pcall(fn, ...)
     if ok then return result end
@@ -40,12 +78,19 @@ local function try(label, fn, ...)
 end
 M.try = try
 
+--- Reads a UObject field.
+---@param object userdata
+---@param field string
+---@return userdata|nil value nil when the read fails or the value is not a valid UObject.
 local function get(object, field)
     local ok, value = pcall(function() return object[field] end)
     if ok and M.valid(value) then return value end
     return nil
 end
 
+--- A default object (CDO) by path, cached.
+---@param path string Full object path, e.g. "/Script/Engine.Default__GameplayStatics".
+---@return userdata|nil
 local function default(path)
     local object = defaults[path]
     if not M.valid(object) then
@@ -55,19 +100,53 @@ local function default(path)
     return object
 end
 
-function M.world()
-    local world = UEHelpers.GetWorld()
-    if M.valid(world) then return world end
-    return nil
+--- Runs `fn(...)` with the player controller and the world looked up at most once. UEHelpers
+--- searches the whole object list for the controller on every call, and one tick needs it
+--- several times. The lookups are dropped when `fn` returns, so nothing outlives the tick.
+---@param fn function
+---@param ... any Arguments for `fn`.
+function M.batch(fn, ...)
+    if cache then return fn(...) end
+    cache = {}
+    local ok, err = pcall(fn, ...)
+    cache = nil
+    if not ok then error(err, 0) end
 end
 
+--- The local player controller (once per `batch`).
+---@return userdata|nil
+local function playerController()
+    if cache and cache.controller ~= nil then return cache.controller or nil end
+    local controller = UEHelpers.GetPlayerController()
+    if not M.valid(controller) then controller = nil end
+    if cache then cache.controller = controller or false end
+    return controller
+end
+
+--- The current world (once per `batch`).
+---@return userdata|nil
+function M.world()
+    if cache and cache.world ~= nil then return cache.world or nil end
+    local world = nil
+    local controller = playerController()
+    if controller then world = try("GetWorld", function() return controller:GetWorld() end) end
+    if not M.valid(world) then world = UEHelpers.GetWorld() end
+    if not M.valid(world) then world = nil end
+    if cache then cache.world = world or false end
+    return world
+end
+
+--- Whether the current world is the game world (L_Main), not the main menu or a loading level.
+---@return boolean gameplay
+---@return string|nil name Full name of the world, for log lines.
 function M.isGameplayWorld()
     local world = M.world()
-    if not world then return false end
+    if not world then return false, nil end
     local name = try("GetFullName", function() return world:GetFullName() end)
-    return name ~= nil and name:find("L_Main", 1, true) ~= nil
+    return name ~= nil and name:find("L_Main", 1, true) ~= nil, name
 end
 
+---@return userdata|nil array GameState.PlayerArray (a TArray of PlayerStates).
 local function playerArray()
     local world = M.world()
     local gameState = world and get(world, "GameState")
@@ -77,6 +156,7 @@ local function playerArray()
     return array
 end
 
+---@return integer|nil count Players in the session; nil when the player array cannot be read.
 local function playerCount()
     local array = playerArray()
     if not array then return nil end
@@ -87,42 +167,83 @@ local function playerCount()
     return count
 end
 
--- Subnautica 2 runs a listen server even in single player, so the net mode alone is not enough:
--- only more than one player in the session counts as multiplayer.
+--- Whether other players are in the session. Subnautica 2 runs a listen server even in single
+--- player, so only the player list tells: more than one player is multiplayer. (The net mode
+--- cannot be read: UWorld::GetNetMode is no UFunction.) When the list cannot be read, only a
+--- standalone game counts as single player, so a session is never paused by mistake.
+---@return boolean
 function M.isMultiplayer()
-    local world = M.world()
-    if not world then return false end
-    local mode = try("GetNetMode", function() return world:GetNetMode() end)
-    if mode == nil then return false end
-    local networked
-    if type(mode) == "number" then
-        networked = mode ~= 0
-    else
-        networked = not tostring(mode):find("Standalone", 1, true) and tostring(mode) ~= "0"
-    end
-    if not networked then return false end
     local count = playerCount()
-    return count == nil or count > 1
+    if count then return count > 1 end
+    local world, lib = M.world(), default("/Script/Engine.Default__KismetSystemLibrary")
+    if not world or not M.valid(lib) then return true end
+    return try("IsStandalone", function() return lib:IsStandalone(world) end) ~= true
 end
 
--- WBP_MainScreen.Layers sits above the HUD and below menus; HUDScreen is the fallback.
+--- Whether a game screen is shown: in the viewport or inside another widget (CommonUI layer).
+--- A screen the game has dropped (HUD rebuilt) is neither, but exists until garbage collection.
+---@param screen userdata
+---@return boolean
+local function isLive(screen)
+    if try("IsInViewport", function() return screen:IsInViewport() end) == true then return true end
+    return M.valid(try("GetParent", function() return screen:GetParent() end))
+end
+
+--- The game screen to attach to: the live instance of the class, else the first valid one.
+---@param className string
+---@return userdata|nil screen
+---@return boolean live
+local function pickScreen(className)
+    local all = try("FindAllOf", FindAllOf, className)
+    local first = nil
+    if type(all) == "table" then
+        for _, screen in ipairs(all) do
+            if M.valid(screen) then
+                if isLive(screen) then return screen, true end
+                first = first or screen
+            end
+        end
+    end
+    if first then return first, false end
+    local one = try("FindFirstOf", FindFirstOf, className)
+    if M.valid(one) then return one, false end
+    return nil, false
+end
+
+--- Finds the widget the overlay is added to. WBP_MainScreen.Layers sits above the HUD and below
+--- menus; the HUD screen's root widget is the fallback.
+---@return userdata|nil host Panel to add the overlay to.
+---@return userdata|nil outer Outer object for new widgets (the screen's WidgetTree).
+---@return string|nil ownerKey Address of the game screen, so a rebuilt HUD (a new screen object)
+---  is noticed while the old one still exists.
+---@return boolean live Whether that screen is shown right now.
 function M.findOverlayHost()
-    local main = try("FindFirstOf", FindFirstOf, "WBP_MainScreen_C")
-    if M.valid(main) then
+    local main, live = pickScreen("WBP_MainScreen_C")
+    if main then
         local tree = get(main, "WidgetTree")
         local layers = get(main, "Layers")
-        if tree and layers then return layers, tree end
+        if tree and layers then return layers, tree, M.address(main), live end
         local rootWidget = tree and get(tree, "RootWidget")
-        if rootWidget then return rootWidget, tree end
+        if rootWidget then return rootWidget, tree, M.address(main), live end
     end
 
-    local hud = try("FindFirstOf", FindFirstOf, "WBP_HUDScreen_C")
-    local tree = M.valid(hud) and get(hud, "WidgetTree")
+    local hud
+    hud, live = pickScreen("WBP_HUDScreen_C")
+    local tree = hud and get(hud, "WidgetTree")
     local rootWidget = tree and get(tree, "RootWidget")
-    if rootWidget then return rootWidget, tree end
-    return nil, nil
+    if rootWidget then return rootWidget, tree, M.address(hud), live end
+    return nil, nil, nil, false
 end
 
+--- The owner key of the live game screen.
+---@return string|nil key nil when no screen is known to be live (then nothing should change).
+function M.liveOwnerKey()
+    local _, _, key, live = M.findOverlayHost()
+    return live and key or nil
+end
+
+---@param name string UMG class name, e.g. "CanvasPanel".
+---@return userdata|nil
 local function widgetClass(name)
     local class = classes[name]
     if not M.valid(class) then
@@ -132,6 +253,10 @@ local function widgetClass(name)
     return M.valid(class) and class or nil
 end
 
+--- Creates a UMG widget.
+---@param className string UMG class name, e.g. "Image".
+---@param outer userdata Outer object (the host's WidgetTree).
+---@return userdata|nil widget
 function M.newWidget(className, outer)
     local class = widgetClass(className)
     if not class then
@@ -142,7 +267,12 @@ function M.newWidget(className, outer)
     return M.valid(widget) and widget or nil
 end
 
--- Returns the slot. Canvas slots get top-left anchors; anything else is stretched to fill.
+--- Adds a child to a panel. Canvas slots get top-left anchors and no auto size; slots of other
+--- panels are stretched to fill.
+---@param parent userdata Panel widget.
+---@param child userdata
+---@param zOrder integer|nil Only used by canvas slots.
+---@return userdata|nil slot
 function M.attach(parent, child, zOrder)
     local slot = try("AddChildToCanvas", function() return parent:AddChildToCanvas(child) end)
     if M.valid(slot) then
@@ -166,6 +296,9 @@ function M.attach(parent, child, zOrder)
     return nil
 end
 
+--- Stretches a canvas slot over the whole parent.
+---@param slot userdata CanvasPanelSlot.
+---@param zOrder integer|nil
 function M.fill(slot, zOrder)
     try("slot fill", function()
         slot:SetMinimum({ X = 0, Y = 0 })
@@ -175,33 +308,54 @@ function M.fill(slot, zOrder)
     end)
 end
 
+--- Sets position and size of a canvas slot.
+---@param slot userdata|nil CanvasPanelSlot; nil is ignored.
+---@param x number
+---@param y number
+---@param w number
+---@param h number
 function M.place(slot, x, y, w, h)
     if not slot then return end
     slot:SetPosition({ X = x, Y = y })
     slot:SetSize({ X = w, Y = h })
 end
 
+--- Moves a widget by a render transform (no re-layout).
+---@param widget userdata
+---@param x number
+---@param y number
 function M.translate(widget, x, y)
     widget:SetRenderTranslation({ X = x, Y = y })
 end
 
+---@param widget userdata
+---@param degrees number Clockwise.
 function M.rotate(widget, degrees)
     widget:SetRenderTransformAngle(degrees)
 end
 
--- childrenHittable: the widget itself ignores the mouse, but a hit-testable child (the wheel
--- catcher) still gets it.
+--- Shows or hides a widget. Shown widgets never take the mouse.
+---@param widget userdata
+---@param visible boolean
+---@param childrenHittable boolean|nil The widget itself ignores the mouse, but a hit-testable
+---  child (the mouse catcher) still gets it.
 function M.show(widget, visible, childrenHittable)
     local shown = childrenHittable and VISIBILITY_SELF_ONLY or VISIBILITY_SHOWN
     widget:SetVisibility(visible and shown or VISIBILITY_HIDDEN)
 end
 
--- Invisible mouse catcher over the whole screen while the world map is open:
---   ScrollBox > Button > Spacer
--- Slate hands the ScrollBox the mouse wheel before the game sees it, so the wheel no longer switches
--- the hotbar; the map reads how far it was scrolled and puts it back to the middle. The Button takes
--- the left mouse button: IsPressed() tells while it is held (dragging the map), and it keeps the
--- mouse captured until release. Returns box, button (button nil if it could not be built).
+--- Builds the invisible mouse catcher that covers the screen while the world map is open:
+--- `ScrollBox > Button > Spacer`.
+---
+--- Slate hands the ScrollBox the mouse wheel before the game sees it, so the wheel no longer
+--- switches the hotbar; the map reads how far it was scrolled and puts it back to the middle.
+--- The Button takes the left mouse button: `IsPressed()` tells while it is held (dragging the
+--- map), and it keeps the mouse captured until release. The catcher starts hidden.
+---@param parent userdata Overlay CanvasPanel.
+---@param outer userdata Outer object for new widgets.
+---@param zOrder integer
+---@return userdata|nil box The ScrollBox; nil if the catcher could not be built.
+---@return userdata|nil button The Button; nil if it could not be built (no dragging then).
 function M.newMouseCatcher(parent, outer, zOrder)
     local box = M.newWidget("ScrollBox", outer)
     local spacer = M.newWidget("Spacer", outer)
@@ -231,43 +385,119 @@ function M.newMouseCatcher(parent, outer, zOrder)
     return box, button
 end
 
+--- Whether the mouse catcher's button is held down.
+---@param button userdata
+---@return boolean
 function M.isPressed(button)
     return try("IsPressed", function() return button:IsPressed() end) == true
 end
 
-function M.setWheelCatcherActive(box, active)
-    box:SetVisibility(active and VISIBILITY_VISIBLE or VISIBILITY_HIDDEN)
+--- Turns a mouse-handling widget (mouse catcher, legend checkbox) on (hit-testable) or off (hidden).
+---@param widget userdata
+---@param active boolean
+function M.setInteractive(widget, active)
+    widget:SetVisibility(active and VISIBILITY_VISIBLE or VISIBILITY_HIDDEN)
 end
 
+--- Creates an invisible checkbox that takes clicks: Slate toggles its state on every click, so a
+--- click is never missed between two ticks, and no key binding runs Lua on another thread.
+--- Starts hidden.
+---@param parent userdata Overlay CanvasPanel.
+---@param outer userdata Outer object for new widgets.
+---@param zOrder integer
+---@return userdata|nil box
+---@return userdata|nil slot
+function M.newCheckBox(parent, outer, zOrder)
+    local box = M.newWidget("CheckBox", outer)
+    if not box then return nil, nil end
+    local slot = M.attach(parent, box, zOrder)
+    if not slot then return nil, nil end
+    try("CheckBox SetRenderOpacity", function() box:SetRenderOpacity(0) return true end)
+    try("CheckBox IsFocusable", function() box.IsFocusable = false end)
+    box:SetVisibility(VISIBILITY_HIDDEN)
+    return box, slot
+end
+
+---@param box userdata CheckBox.
+---@return boolean|nil checked nil when it cannot be read.
+function M.isChecked(box)
+    local checked = try("IsChecked", function() return box:IsChecked() end)
+    if type(checked) ~= "boolean" then return nil end
+    return checked
+end
+
+---@param box userdata CheckBox.
+---@param checked boolean
+function M.setChecked(box, checked)
+    try("SetIsChecked", function() box:SetIsChecked(checked) return true end)
+end
+
+---@param box userdata ScrollBox.
+---@return number|nil offset
 function M.scrollOffset(box)
     local offset = try("GetScrollOffset", function() return box:GetScrollOffset() end)
     return type(offset) == "number" and offset or nil
 end
 
+---@param box userdata ScrollBox.
+---@param offset number
 function M.setScrollOffset(box, offset)
     try("SetScrollOffset", function() box:SetScrollOffset(offset) return true end)
 end
 
+---@param widget userdata
+---@param alpha number 0..1
 function M.opacity(widget, alpha)
     widget:SetRenderOpacity(alpha)
 end
 
+--- Clips a widget's children to its bounds.
+---@param widget userdata
 function M.clip(widget)
     try("SetClipping", function() widget:SetClipping(CLIP_TO_BOUNDS) end)
 end
 
+---@param image userdata
+---@param color LinearColor
 function M.tint(image, color)
     image:SetColorAndOpacity(color)
 end
 
+--- Sets an image's texture; nil leaves the brush unchanged.
+---@param image userdata
+---@param texture userdata|nil
 function M.brush(image, texture)
     if texture then image:SetBrushFromTexture(texture, false) end
 end
 
--- Imported textures are cached by path; the cache is revalidated because a level change can GC them.
+--- Texture keeper: a hidden panel in our widget tree with one image per imported texture. Only
+--- images hold a texture alive; a tooltip texture whose image shows another one would otherwise
+--- be garbage collected while still in the cache. The cache lives exactly as long as the keeper:
+--- a new widget tree starts with an empty cache (`forgetWorldObjects`).
+---@param texture userdata
+local function hold(texture)
+    if not keeper then return end
+    local image = M.newWidget("Image", keeperOuter)
+    if not image then return end
+    try("keeper AddChildToCanvas", function() return keeper:AddChildToCanvas(image) end)
+    try("keeper SetBrushFromTexture", function() image:SetBrushFromTexture(texture, false) return true end)
+    try("keeper SetVisibility", function() image:SetVisibility(VISIBILITY_HIDDEN) return true end)
+end
+
+--- Sets the keeper panel and lets it hold every texture imported so far.
+---@param panel userdata Hidden CanvasPanel in the overlay.
+---@param outer userdata Outer object for new widgets.
+function M.setTextureKeeper(panel, outer)
+    keeper, keeperOuter = panel, outer
+    for _, texture in pairs(textures) do hold(texture) end
+end
+
+--- Imports an image file as a texture, cached by path while the keeper holds it.
+---@param relativePath string Path relative to the Scripts folder.
+---@return userdata|nil texture nil (logged) when the file cannot be imported.
 function M.texture(relativePath)
     local texture = textures[relativePath]
-    if M.valid(texture) then return texture end
+    if texture and M.valid(texture) then return texture end
     local world = M.world()
     local lib = default("/Script/Engine.Default__KismetRenderingLibrary")
     if not world or not M.valid(lib) then return nil end
@@ -279,9 +509,18 @@ function M.texture(relativePath)
         return nil
     end
     textures[relativePath] = texture
+    hold(texture)
     return texture
 end
 
+--- Creates a visible image in a panel.
+---@param parent userdata Panel widget.
+---@param outer userdata Outer object for new widgets.
+---@param texture userdata|nil
+---@param color LinearColor|nil Tint.
+---@param zOrder integer|nil
+---@return userdata|nil image
+---@return userdata|nil slot
 function M.newImage(parent, outer, texture, color, zOrder)
     local image = M.newWidget("Image", outer)
     if not image then return nil, nil end
@@ -292,12 +531,14 @@ function M.newImage(parent, outer, texture, color, zOrder)
     return image, slot
 end
 
+---@return userdata|nil
 local function layoutLibrary()
     local lib = default("/Script/UMG.Default__WidgetLayoutLibrary")
     return M.valid(lib) and lib or nil
 end
 
--- Sizes and positions are in Slate units (pixels divided by the DPI scale), matching widget layout.
+--- Viewport size in Slate units.
+---@return number|nil width, number|nil height
 function M.viewportSize()
     local world, lib = M.world(), layoutLibrary()
     if not world or not lib then return nil end
@@ -308,6 +549,8 @@ function M.viewportSize()
     return size.X / scale, size.Y / scale
 end
 
+--- Mouse position on the viewport in Slate units.
+---@return number|nil x, number|nil y
 function M.mousePosition()
     local world, lib = M.world(), layoutLibrary()
     if not world or not lib then return nil end
@@ -316,60 +559,69 @@ function M.mousePosition()
     return pos.X, pos.Y
 end
 
-local function refreshPlayer()
-    cachedController = UEHelpers.GetPlayerController()
-    cachedPawn = M.valid(cachedController) and get(cachedController, "Pawn") or nil
+--- The local player controller and its pawn, read now.
+---@return userdata|nil controller
+---@return userdata|nil pawn
+local function controllerAndPawn()
+    local controller = playerController()
+    if not M.valid(controller) then return nil, nil end
+    return controller, get(controller, "Pawn")
 end
 
--- Returns world X/Y and the camera yaw in degrees (0 = +X, clockwise on the map).
-function M.playerPose(now)
-    if not M.valid(cachedPawn) or now >= refreshPawnAt then
-        refreshPlayer()
-        refreshPawnAt = now + 2.0
-    end
-    if not M.valid(cachedPawn) then return nil end
+--- Position and heading of the local player.
+---@return number|nil x World X; nil without a pawn.
+---@return number|nil y World Y.
+---@return number|nil yaw Camera yaw in degrees (0 = +X, clockwise on the map).
+function M.playerPose()
+    local controller, pawn = controllerAndPawn()
+    if not pawn then return nil end
 
-    local location = try("K2_GetActorLocation", function() return cachedPawn:K2_GetActorLocation() end)
+    local location = try("K2_GetActorLocation", function() return pawn:K2_GetActorLocation() end)
     if not location then return nil end
 
-    local yaw = nil
-    if M.valid(cachedController) then
-        local rotation = try("GetControlRotation", function() return cachedController:GetControlRotation() end)
-        yaw = rotation and rotation.Yaw
-    end
+    local rotation = try("GetControlRotation", function() return controller:GetControlRotation() end)
+    local yaw = rotation and rotation.Yaw
     if not yaw then
-        local forward = try("GetActorForwardVector", function() return cachedPawn:GetActorForwardVector() end)
+        local forward = try("GetActorForwardVector", function() return pawn:GetActorForwardVector() end)
         yaw = forward and math.deg(math.atan(forward.Y, forward.X)) or 0
     end
     return location.X, location.Y, yaw
 end
 
+---@param paused boolean
+---@return boolean ok Whether the call went through.
 function M.setPaused(paused)
     local world, statics = M.world(), default("/Script/Engine.Default__GameplayStatics")
     if not world or not M.valid(statics) then return false end
     return try("SetGamePaused", function() return statics:SetGamePaused(world, paused) end) ~= nil
 end
 
+---@return boolean
 function M.isPaused()
     local world, statics = M.world(), default("/Script/Engine.Default__GameplayStatics")
     if not world or not M.valid(statics) then return false end
     return try("IsGamePaused", function() return statics:IsGamePaused(world) end) == true
 end
 
+--- Shows or hides the mouse cursor.
+---@param visible boolean
+---@return boolean|nil previous The previous state, to restore it later; nil without a controller.
 function M.setCursorVisible(visible)
-    local controller = UEHelpers.GetPlayerController()
+    local controller = playerController()
     if not M.valid(controller) then return nil end
     local previous = try("bShowMouseCursor", function() return controller.bShowMouseCursor end)
     try("bShowMouseCursor", function() controller.bShowMouseCursor = visible end)
     return previous
 end
 
-local EMOUSELOCK_DONOTLOCK = 0
-
--- Input mode while the world map is open: the mouse is released at once (no click needed) and,
--- with uiOnly, clicks and keys no longer reach the game. focus is a widget of ours.
+--- Input mode while the world map is open: the mouse is released at once (no click needed).
+--- Closing restores game-only input.
+---@param open boolean
+---@param uiOnly boolean|nil While open: clicks and keys no longer reach the game.
+---@param focus userdata|nil Widget of ours to focus.
+---@return boolean ok
 function M.setMapInputMode(open, uiOnly, focus)
-    local controller = UEHelpers.GetPlayerController()
+    local controller = playerController()
     local lib = default("/Script/UMG.Default__WidgetBlueprintLibrary")
     if not M.valid(controller) or not M.valid(lib) then return false end
     if not open then
@@ -394,12 +646,15 @@ function M.setMapInputMode(open, uiOnly, focus)
     end) ~= nil
 end
 
+--- Whether the game shows the mouse cursor (a menu or text field is open, or our map).
+---@return boolean
 function M.isCursorVisible()
-    local controller = UEHelpers.GetPlayerController()
+    local controller = playerController()
     if not M.valid(controller) then return false end
     return try("bShowMouseCursor", function() return controller.bShowMouseCursor end) == true
 end
 
+---@return integer|nil frame The engine's frame counter.
 local function frameNumber()
     local lib = default("/Script/Engine.Default__KismetSystemLibrary")
     if not M.valid(lib) then return nil end
@@ -407,10 +662,12 @@ local function frameNumber()
     return type(frame) == "number" and frame or nil
 end
 
--- Mouse wheel this frame: +1 up, -1 down, 0 none. Read from the player's input state, so it only
--- sees the wheel when the wheel catcher did not take it. Two polls in one frame count once.
 local wheelKeys = nil
 local lastWheelFrame = nil
+
+--- Mouse wheel this frame, read from the player's input state. Only sees the wheel when the mouse
+--- catcher did not take it (fallback). Two polls in one frame count once.
+---@return integer delta +1 up, -1 down, 0 none.
 function M.wheelDelta()
     local frame = frameNumber()
     if frame then
@@ -424,7 +681,7 @@ function M.wheelDelta()
         end)
         if not ok then return 0 end
     end
-    local controller = M.valid(cachedController) and cachedController or UEHelpers.GetPlayerController()
+    local controller = playerController()
     if not M.valid(controller) then return 0 end
     local ok, delta = pcall(function()
         if controller:WasInputKeyJustPressed(wheelKeys.up) then return 1 end
@@ -434,51 +691,61 @@ function M.wheelDelta()
     return ok and delta or 0
 end
 
--- SetIgnoreMove/LookInput are counters in the engine; callers must pair true with false.
+--- Stops or resumes mouse look and movement. SetIgnoreMove/LookInput are counters in the engine:
+--- every `true` must be paired with a `false`.
+---@param ignored boolean
+---@return boolean ok Whether the move input call went through.
 function M.setGameInputIgnored(ignored)
-    local controller = UEHelpers.GetPlayerController()
+    local controller = playerController()
     if not M.valid(controller) then return false end
     local ok = try("SetIgnoreMoveInput", function() controller:SetIgnoreMoveInput(ignored) return true end) ~= nil
     try("SetIgnoreLookInput", function() controller:SetIgnoreLookInput(ignored) return true end)
     return ok
 end
 
--- DisableInput takes the pawn's and the controller's input components off the input stack, so their
--- bindings (hotbar, tools, menus) stop firing. Key states still update. Paired: the objects that
--- were disabled are remembered and enabled again, even if the HUD was rebuilt in between.
-local inputDisabledOn = nil
+---@type { pawn: boolean, controller: boolean }|nil What was disabled; the objects are looked up again.
+local inputDisabled = nil
+
+--- Takes the pawn's and the controller's input components off the input stack, so their bindings
+--- (hotbar, tools, menus) stop firing; key states still update. Enabling undoes exactly what was
+--- disabled, on the current controller and pawn, even if the HUD was rebuilt in between.
+---@param disabled boolean
+---@return boolean ok
 function M.setGameInputDisabled(disabled)
     if disabled then
-        if inputDisabledOn then return true end
-        local controller = UEHelpers.GetPlayerController()
-        if not M.valid(controller) then return false end
-        local pawn = get(controller, "Pawn")
+        if inputDisabled then return true end
+        local controller, pawn = controllerAndPawn()
+        if not controller then return false end
         local done = {}
-        if pawn and try("Pawn DisableInput", function() pawn:DisableInput(controller) return true end) then
-            done.pawn = pawn
-        end
-        if try("Controller DisableInput", function() controller:DisableInput(controller) return true end) then
-            done.controller = controller
-        end
+        done.pawn = pawn ~= nil and try("Pawn DisableInput", function() pawn:DisableInput(controller) return true end) == true
+        done.controller = try("Controller DisableInput", function() controller:DisableInput(controller) return true end) == true
         if not done.pawn and not done.controller then return false end
-        inputDisabledOn = done
+        inputDisabled = done
         return true
     end
-    local done = inputDisabledOn
-    inputDisabledOn = nil
+    local done = inputDisabled
+    inputDisabled = nil
     if not done then return false end
-    local controller = M.valid(done.controller) and done.controller or UEHelpers.GetPlayerController()
-    if not M.valid(controller) then return false end
-    if done.controller and M.valid(done.controller) then
+    -- If the pawn changed meanwhile, enabling the new one is harmless.
+    local controller, pawn = controllerAndPawn()
+    if not controller then return false end
+    if done.controller then
         try("Controller EnableInput", function() controller:EnableInput(controller) return true end)
     end
-    if done.pawn and M.valid(done.pawn) then
-        try("Pawn EnableInput", function() done.pawn:EnableInput(controller) return true end)
+    if done.pawn and pawn then
+        try("Pawn EnableInput", function() pawn:EnableInput(controller) return true end)
     end
     return true
 end
 
--- FString / FText / FName results arrive as userdata with ToString; plain strings pass through.
+--- Forgets the disabled input state (after a level change the old world's controller is gone).
+function M.forgetInputState()
+    inputDisabled = nil
+end
+
+--- Converts FString / FText / FName results (userdata with ToString) to a Lua string.
+---@param value any
+---@return string|nil
 function M.str(value)
     if type(value) == "string" then return value end
     if value == nil then return nil end
@@ -487,7 +754,10 @@ function M.str(value)
     return nil
 end
 
--- Stable identity: UE4SS hands out a fresh Lua wrapper per access, so compare engine addresses.
+--- Stable identity of a UObject. UE4SS hands out a fresh Lua wrapper per access, so objects are
+--- compared by engine address.
+---@param object any
+---@return string|nil key nil for invalid objects.
 function M.address(object)
     if not M.valid(object) then return nil end
     local ok, result = pcall(function() return object:GetAddress() end)
@@ -495,7 +765,10 @@ function M.address(object)
     return tostring(object)
 end
 
--- Calls fn(element) for each UObject in a TArray (or a plain Lua list).
+--- Calls `fn(element)` for each element of a TArray (or a plain Lua list). Errors in `fn` are
+--- logged and do not stop the loop.
+---@param array any
+---@param fn fun(element: any)
 function M.forEach(array, fn)
     if type(array) == "table" then
         for _, value in ipairs(array) do pcall(fn, value) end
@@ -514,7 +787,8 @@ function M.forEach(array, fn)
     if not ok then util.log("Verbose", "TArray ForEach failed: %s", tostring(err)) end
 end
 
--- Game language as a lowercase code ("de", "en"), from the engine's active culture.
+--- Game language from the engine's active culture.
+---@return string|nil code Lowercase language code such as "de" or "en".
 function M.language()
     local lib = default("/Script/Engine.Default__KismetInternationalizationLibrary")
     if not M.valid(lib) then return nil end
@@ -528,51 +802,61 @@ function M.language()
     return nil
 end
 
--- Every other player: { key, name, pawn } from GameState.PlayerArray. The pawn is nil while the
--- server does not replicate it to us (out of network range).
-function M.otherPlayers()
-    local array = playerArray()
-    if not array then return {} end
-
-    local controller = UEHelpers.GetPlayerController()
-    local ownState = M.valid(controller) and get(controller, "PlayerState") or nil
-    local ownStateKey = ownState and M.address(ownState)
-    local ownPawnKey = M.valid(cachedPawn) and M.address(cachedPawn) or nil
-
-    local result = {}
-    M.forEach(array, function(playerState)
-        if not M.valid(playerState) then return end
-        local key = M.address(playerState)
-        if key == ownStateKey then return end
-        local spectator = false
-        pcall(function() spectator = playerState.bOnlySpectator == true end)
-        if spectator then return end
-
-        local pawn = try("GetPawn", function() return playerState:GetPawn() end)
-        if not M.valid(pawn) then pawn = get(playerState, "PawnPrivate") end
-        if pawn and M.address(pawn) == ownPawnKey then return end
-
-        local name = M.str(try("GetPlayerName", function() return playerState:GetPlayerName() end))
-        if not name or name == "" then
-            pcall(function() name = M.str(playerState.PlayerNamePrivate) end)
-        end
-        result[#result + 1] = { key = key, name = name, pawn = pawn }
-    end)
-    return result
-end
-
--- World X/Y and yaw of any actor.
-function M.actorPose(actor)
-    if not M.valid(actor) then return nil end
+--- Position and heading of an actor, read now.
+---@param actor userdata
+---@return number|nil x, number|nil y, number|nil yaw
+local function actorPose(actor)
     local location = try("K2_GetActorLocation", function() return actor:K2_GetActorLocation() end)
     if not location then return nil end
     local rotation = try("K2_GetActorRotation", function() return actor:K2_GetActorRotation() end)
     return location.X, location.Y, rotation and rotation.Yaw or 0
 end
 
+--- Every other player, read fresh from GameState.PlayerArray. Spectators, inactive players and
+--- the local player are left out. The pawn comes from the PawnPrivate field (the engine clears it
+--- when the pawn goes) and is used at once, never kept.
+---@param withNames boolean|nil false skips the name lookup.
+---@return OtherPlayerInfo[]
+function M.otherPlayers(withNames)
+    local array = playerArray()
+    if not array then return {} end
+
+    local controller, ownPawn = controllerAndPawn()
+    local ownState = controller and get(controller, "PlayerState") or nil
+    local ownStateKey = ownState and M.address(ownState)
+    local ownPawnKey = ownPawn and M.address(ownPawn)
+
+    local result = {}
+    M.forEach(array, function(playerState)
+        if not M.valid(playerState) then return end
+        local key = M.address(playerState)
+        if key == ownStateKey then return end
+        local skip = false
+        pcall(function() skip = playerState.bOnlySpectator == true or playerState.bIsInactive == true end)
+        if skip then return end
+
+        local entry = { key = key }
+        local pawn = get(playerState, "PawnPrivate")
+        if pawn then
+            if M.address(pawn) == ownPawnKey then return end
+            entry.x, entry.y, entry.yaw = actorPose(pawn)
+        end
+        if withNames ~= false then
+            entry.name = M.str(try("GetPlayerName", function() return playerState:GetPlayerName() end))
+            if not entry.name or entry.name == "" then
+                pcall(function() entry.name = M.str(playerState.PlayerNamePrivate) end)
+            end
+        end
+        result[#result + 1] = entry
+    end)
+    return result
+end
+
+--- Drops every texture reference together with the keeper. Called when our widgets are gone
+--- (HUD rebuilt, level change) or before a new widget tree is built.
 function M.forgetWorldObjects()
-    cachedController, cachedPawn = nil, nil
-    refreshPawnAt = 0
+    textures = {}
+    keeper, keeperOuter = nil, nil
 end
 
 return M

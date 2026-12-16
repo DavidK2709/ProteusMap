@@ -1,8 +1,11 @@
--- Minimap and large map share one widget tree:
---   canvas (fullscreen) > dim, frame, viewport (clipped) > water, content > map, biome labels,
---   markers, other players, player
--- Layout (zoom, mode, screen size) positions everything inside `content` once; per tick only the
--- content offset and the player arrows move, all as render transforms.
+--- Minimap and large world map. Both share one widget tree:
+---
+---     canvas (fullscreen) > dim, frame, viewport (clipped) > water, content > map, biome labels,
+---                                                           markers, other players, player
+---                         > tooltip, legend, mouse catcher, texture keeper
+---
+--- A layout (zoom, mode, screen size) positions everything inside `content` once; per tick only
+--- the content offset and the player arrows move, all as render transforms.
 local ue = require("proteus.ue")
 local util = require("proteus.util")
 local catalog = require("proteus.catalog")
@@ -10,32 +13,56 @@ local legend = require("proteus.legend")
 local text = require("proteus.text")
 local players = require("proteus.players")
 
+---@class Layout Geometry of the current mode, in Slate units.
+---@field large boolean World map (true) or minimap.
+---@field x number Left edge of the map viewport on screen.
+---@field y number Top edge of the map viewport on screen.
+---@field w number Viewport width.
+---@field h number Viewport height.
+---@field scale number Slate units per map pixel.
+---@field contentW number Width of the whole map at this scale.
+---@field contentH number Height of the whole map at this scale.
+---@field markerW number Pin width.
+---@field markerH number Pin height.
+---@field playerSize number Player arrow size.
+
+---@class proteus.view
+---@field largeOpen boolean Whether the world map is open.
+---@field minimapVisible boolean Whether the minimap is switched on.
 local M = { largeOpen = false, minimapVisible = true }
 
 local WHITE = { R = 1, G = 1, B = 1, A = 1 }
-local EPSILON = 0.25
-local STALE_ALPHA = 0.45
+local EPSILON = 0.25              -- smaller moves are not pushed to the widgets
+local STALE_ALPHA = 0.45          -- opacity of players whose position is only the last known one
 local INPUT_RESTORE_DELAY = 0.1   -- seconds after closing before the game gets its input mode back
+local WHEEL_MAX_STEPS = 4         -- zoom steps per tick at most, however fast the wheel turns
+local WHEEL_SANE = 2000           -- larger scroll jumps are layout resets, not the wheel
 
+---@type ProteusConfig
 local Config
-local w = nil              -- widgets; nil while detached
+---@type table|nil Our widgets; nil while detached.
+local w = nil
+---@type Layout|nil
 local layout = nil
 local needLayout = true
 local screenW, screenH = nil, nil
 local nextAttachAt, nextScreenCheck = 0, 0
 local zoom = { mini = 4, large = 1 }
-local center = nil         -- large map view centre in map pixels; nil = follow player on next tick
+---@type { x: number, y: number }|nil Large map view centre in map pixels; nil = player on the next tick.
+local center = nil
 local pausedByUs, previousCursor, inputBlocked, inputModeSet = false, nil, false, false
 local restoreInputAt = nil
-local wheelBase, wheelStep = nil, nil   -- wheel catcher: confirmed resting offset, smallest step seen
-local WHEEL_MAX_STEPS = 4
-local WHEEL_SANE = 2000                 -- larger jumps are layout resets, not the wheel
-local drag = nil                        -- while the left button is held: start mouse + start centre
+local wheelBase, wheelStep = nil, nil   -- mouse catcher: confirmed resting offset, smallest step seen
+---@type { blocked: boolean, x: number, y: number, cx: number, cy: number }|nil Running drag: start mouse and start centre.
+local drag = nil
 local applied = {}         -- last values pushed to render transforms
-local hovered = nil
+local hovered = nil        -- marker under the mouse
 local tooltipShown = false
 local clock = 0
+local nextIgnoredLog = 0   -- clock time from which an ignored hotkey is logged again
 
+--- Reads the settings and the remembered minimap state.
+---@param config ProteusConfig
 function M.init(config)
     Config = config
     legend.init(config)
@@ -46,25 +73,31 @@ function M.init(config)
     M.minimapVisible = catalog.getFlag("minimap.visible", Config.Minimap.Enabled)
 end
 
+---@return boolean
 local function isActive()
     return M.largeOpen or M.minimapVisible
 end
 
+---@return boolean
 local function othersEnabled()
     return Config.OtherPlayers.Enabled ~= false
 end
 
+---@return string lang Configured language, or the game's language for "auto".
 local function resolveLanguage()
     local wanted = Config.Language or "auto"
     if wanted ~= "auto" then return wanted end
     return ue.language() or "en"
 end
 
+--- Builds the whole widget tree into the game's screen, hidden until the first layout.
+---@return boolean ok
 local function attach()
-    local host, outer = ue.findOverlayHost()
+    local host, outer, ownerKey = ue.findOverlayHost()
     if not host then return false end
 
     catalog.applyLanguage(resolveLanguage())
+    ue.forgetWorldObjects()   -- textures of an earlier widget tree may already be freed
 
     local canvas = ue.newWidget("CanvasPanel", outer)
     local canvasSlot = canvas and ue.attach(host, canvas, 9000)
@@ -74,7 +107,7 @@ local function attach()
     local ok, err = pcall(function()
         local pixel = ue.texture("assets/pixel.png")
         local style = Config.Style
-        local built = { host = host, canvas = canvas, outer = outer, markers = {}, biomes = {}, others = {} }
+        local built = { host = host, canvas = canvas, outer = outer, ownerKey = ownerKey, markers = {}, biomes = {}, others = {} }
 
         built.dim, built.dimSlot = ue.newImage(canvas, outer, pixel, { R = 0, G = 0, B = 0, A = Config.LargeMap.DimOpacity }, 0)
         ue.fill(built.dimSlot, 0)
@@ -110,6 +143,11 @@ local function attach()
             if not built.wheel then util.log("Info", "mouse catcher unavailable, wheel zoom falls back to polling") end
             if built.wheel and not built.dragButton then util.log("Info", "drag button unavailable, map dragging is off") end
         end
+        built.keeper = ue.newWidget("CanvasPanel", outer)
+        if built.keeper and ue.attach(canvas, built.keeper, -1) then
+            ue.show(built.keeper, false)
+            ue.setTextureKeeper(built.keeper, outer)
+        end
         ue.show(canvas, false)
         built.canvasShown = false
         w = built
@@ -124,6 +162,8 @@ local function attach()
     return true
 end
 
+--- Geometry for the current mode, zoom and screen size.
+---@return Layout
 local function computeLayout()
     local map = catalog.map
     local l = { large = M.largeOpen }
@@ -151,6 +191,7 @@ local function computeLayout()
     return l
 end
 
+--- Shows or hides markers and biome labels according to the legend and the minimap settings.
 function M.refreshVisibility()
     if not w or not layout then return end
     local markersAllowed = layout.large or Config.Minimap.ShowMarkers
@@ -171,6 +212,8 @@ function M.refreshVisibility()
     legend.refresh()
 end
 
+--- Positions every widget for a layout and makes it the current one.
+---@param l Layout
 local function applyLayout(l)
     local border = Config.Style.BorderThickness
     ue.place(w.frameSlot, l.x - border, l.y - border, l.w + 2 * border, l.h + 2 * border)
@@ -188,6 +231,12 @@ local function applyLayout(l)
         ue.place(biome.slot, b.x * l.scale - b.labelW / 2, b.y * l.scale - b.labelH / 2, b.labelW, b.labelH)
     end
     ue.place(w.playerSlot, 0, 0, l.playerSize, l.playerSize)
+    -- Slate caches what it drew. Pins that leave the clipped viewport (world map -> minimap) are
+    -- not painted again, so their old picture could stay on screen while another mod or a game
+    -- menu keeps that frame busy. Hiding and showing the content in the same tick makes Slate
+    -- rebuild it; both happen before the next paint, so nothing flickers.
+    ue.show(w.content, false)
+    ue.show(w.content, true)
 
     ue.show(w.dim, l.large and Config.LargeMap.DimOpacity > 0)
     local alpha = l.large and 1 or Config.Minimap.Opacity
@@ -195,7 +244,7 @@ local function applyLayout(l)
     ue.opacity(w.frame, alpha)
 
     if w.wheel then
-        ue.setWheelCatcherActive(w.wheel, l.large)
+        ue.setInteractive(w.wheel, l.large)
         wheelBase = nil
     end
 
@@ -206,6 +255,12 @@ local function applyLayout(l)
     M.refreshVisibility()
 end
 
+--- Offset of `content` inside the viewport that puts a map point in the middle. On the large map
+--- the map edges are not scrolled past, and a map smaller than the viewport is centred.
+---@param l Layout
+---@param cx number Map pixel X to centre on.
+---@param cy number Map pixel Y to centre on.
+---@return number ox, number oy
 local function contentOffset(l, cx, cy)
     local ox, oy = l.w / 2 - cx * l.scale, l.h / 2 - cy * l.scale
     if l.large then
@@ -215,6 +270,7 @@ local function contentOffset(l, cx, cy)
     return ox, oy
 end
 
+--- Keeps the large map's view centre where no map edge is scrolled past.
 local function clampCenter()
     if not center or not layout then return end
     local map = catalog.map
@@ -223,8 +279,10 @@ local function clampCenter()
     center.y = halfH * 2 >= map.height and map.height / 2 or util.clamp(center.y, halfH, map.height - halfH)
 end
 
--- Other players --------------------------------------------------------------------------------
+-- Other players ---------------------------------------------------------------------------------
 
+--- Hides the arrows (and names) of other players from index `from` on.
+---@param from integer
 local function hideOthers(from)
     for i = from, #w.others do
         local item = w.others[i]
@@ -236,6 +294,8 @@ local function hideOthers(from)
     end
 end
 
+--- Draws one arrow (and optionally a name) per other player; widgets are reused between ticks.
+---@param l Layout
 local function updateOthers(l)
     local cfg = Config.OtherPlayers
     local visible = othersEnabled() and catalog.isVisible("players") and (l.large or cfg.ShowOnMinimap ~= false)
@@ -292,7 +352,7 @@ local function updateOthers(l)
     hideOthers(#players.list + 1)
 end
 
--- Tooltips ------------------------------------------------------------------------------------
+-- Tooltips --------------------------------------------------------------------------------------
 
 local function hideTooltip()
     if tooltipShown then
@@ -302,6 +362,10 @@ local function hideTooltip()
     hovered = nil
 end
 
+--- Shows the tooltip of the marker nearest to the mouse (within `Markers.HoverRadius` of the pin
+--- head) and moves the legend's hover highlight.
+---@param ox number Current content offset X.
+---@param oy number Current content offset Y.
 local function updateHover(ox, oy)
     local mx, my = ue.mousePosition()
     if not mx then return end
@@ -341,6 +405,7 @@ local function updateHover(ox, oy)
     ue.place(w.tooltipSlot, tx, ty, p.tooltipW, p.tooltipH)
 end
 
+---@param shown boolean
 local function setCanvasShown(shown)
     if w and w.canvasShown ~= shown then
         ue.show(w.canvas, shown, true)
@@ -348,8 +413,10 @@ local function setCanvasShown(shown)
     end
 end
 
--- Gives the game its normal input mode back, unless something else (the game's own menu, opened
--- with the same Esc press) has shown the mouse cursor in the meantime.
+--- Gives the game its normal input mode back once the delay after closing has passed, unless
+--- something else (the game's own menu, opened with the same Esc press) has shown the mouse
+--- cursor in the meantime.
+---@param now number Mod clock in seconds.
 local function restoreInputMode(now)
     if not restoreInputAt or now < restoreInputAt then return end
     restoreInputAt = nil
@@ -357,9 +424,10 @@ local function restoreInputMode(now)
     ue.setMapInputMode(false)
 end
 
--- Mouse wheel on the open world map. The wheel catcher scrolls instead of the game; its offset is
--- read here and reset to the middle, so several notches between two ticks are not lost. Without a
--- catcher the wheel is polled from the player's input state.
+--- Mouse wheel on the open world map. The mouse catcher scrolls instead of the game; its offset
+--- is read here and put back to the middle, so several notches between two ticks are not lost.
+--- The step size of one notch is learned from the smallest move seen. Without a catcher the wheel
+--- is polled from the player's input state.
 local function readWheel()
     if Config.LargeMap.MouseWheelZoom == false then return end
     if not w.wheel then
@@ -387,10 +455,19 @@ local function readWheel()
     M.zoom(moved < 0 and 1 or -1, true, steps)   -- scrolling up moves the offset towards 0
 end
 
--- Dragging the world map: the map point grabbed at the press stays under the mouse. A press on the
--- legend or outside the map does not drag.
+--- Toggles legend rows that were clicked and applies the change to the markers.
+local function pollLegend()
+    if legend.poll() then
+        M.refreshVisibility()
+        catalog.save()
+    end
+end
+
+--- Dragging the world map: the map point grabbed at the press stays under the mouse. A press on
+--- the legend or outside the map does not drag; on a legend row without a checkbox it toggles
+--- the row instead.
 local function updateDrag()
-    if not w.dragButton or Config.LargeMap.MouseDrag == false or not ue.isPressed(w.dragButton) then
+    if not w.dragButton or not ue.isPressed(w.dragButton) then
         drag = nil
         return
     end
@@ -398,7 +475,13 @@ local function updateDrag()
     if not mx then return end
     if not drag then
         local inside = mx >= layout.x and mx <= layout.x + layout.w and my >= layout.y and my <= layout.y + layout.h
-        drag = { blocked = not inside or legend.contains(mx, my), x = mx, y = my, cx = center.x, cy = center.y }
+        local onLegend = legend.contains(mx, my)
+        drag = { blocked = Config.LargeMap.MouseDrag == false or not inside or onLegend,
+                 x = mx, y = my, cx = center.x, cy = center.y }
+        if onLegend and legend.click(mx, my) then
+            M.refreshVisibility()
+            catalog.save()
+        end
         return
     end
     if drag.blocked then return end
@@ -407,6 +490,33 @@ local function updateDrag()
     clampCenter()
 end
 
+local notes = {}
+
+--- Logs a status line at Info level, but only when `value` differs from the last one of that
+--- kind, so a waiting state is reported once instead of every second.
+---@param kind string
+---@param value any
+---@param fmt string
+---@param ... any
+local function note(kind, value, fmt, ...)
+    if notes[kind] == value then return end
+    notes[kind] = value
+    util.log("Info", fmt, ...)
+end
+
+--- A player joined while the world map is open and the game is paused by us: resume, so the
+--- session does not stay frozen for them, and keep clicks and keys from the game from now on.
+local function resumeForJoiners()
+    if not M.largeOpen or not pausedByUs or not ue.isMultiplayer() then return end
+    ue.setPaused(false)
+    pausedByUs = false
+    if inputModeSet then inputModeSet = ue.setMapInputMode(true, true, w and w.canvas or nil) end
+    util.log("Info", "another player joined, game resumed")
+end
+
+--- One update, called by the game-thread loop in main.lua. Attaches the overlay when needed,
+--- follows HUD rebuilds and screen size changes, and moves the map, the arrows and the tooltip.
+---@param now number Mod clock in seconds.
 function M.tick(now)
     clock = now
     restoreInputMode(now)
@@ -419,12 +529,30 @@ function M.tick(now)
         w = nil
         if now < nextAttachAt then return end
         nextAttachAt = now + 1
-        if not ue.isGameplayWorld() or not attach() then return end
+        local gameplay, worldName = ue.isGameplayWorld()
+        if not gameplay then
+            note("attach", worldName, "waiting for the game world (current world: %s)", tostring(worldName))
+            return
+        end
+        if not attach() then
+            note("attach", worldName, "game screen not found yet, retrying every second")
+            return
+        end
+        notes.attach = nil
         needLayout = true
     end
 
     if needLayout or now >= nextScreenCheck then
         nextScreenCheck = now + 1
+        resumeForJoiners()
+        -- A rebuilt HUD is a new screen object: leave the old tree at once, before the engine
+        -- frees it, instead of waiting until it reads as invalid.
+        local liveKey = ue.liveOwnerKey()
+        if liveKey and liveKey ~= w.ownerKey then
+            util.log("Verbose", "game screen replaced, re-attaching")
+            M.detach()
+            return
+        end
         local sw, sh = ue.viewportSize()
         if sw and (sw ~= screenW or sh ~= screenH) then
             screenW, screenH = sw, sh
@@ -433,7 +561,7 @@ function M.tick(now)
     end
     if not screenW then return end
 
-    local wx, wy, yaw = ue.playerPose(now)
+    local wx, wy, yaw = ue.playerPose()
     if not wx then return end
     local px, py = catalog.worldToMap(wx, wy)
 
@@ -471,11 +599,16 @@ function M.tick(now)
     end
 
     if layout.large then
+        pollLegend()
         updateHover(ox, oy)
         readWheel()
     end
 end
 
+--- Opens or closes the world map. Opening pauses the game (single player, configurable), shows
+--- the mouse and, with `BlockGameInput`, stops mouse look, movement and the game's key bindings;
+--- closing undoes exactly what opening did.
+---@param open boolean
 function M.setLargeOpen(open)
     if open == M.largeOpen then return end
     M.largeOpen = open
@@ -487,8 +620,7 @@ function M.setLargeOpen(open)
         pausedByUs = allowPause and ue.setPaused(true) or false
         previousCursor = ue.setCursorVisible(true)
         if Config.LargeMap.BlockGameInput ~= false then
-            -- The mouse is released right away; mouse look and movement stop. While the game keeps
-            -- running (multiplayer), clicks and keys are kept from the game entirely.
+            -- While the game keeps running (multiplayer), clicks and keys are kept from it entirely.
             inputBlocked = ue.setGameInputIgnored(true)
             ue.setGameInputDisabled(true)
             inputModeSet = ue.setMapInputMode(true, not pausedByUs, w and w.canvas or nil)
@@ -510,25 +642,52 @@ function M.setLargeOpen(open)
     needLayout = true
 end
 
--- While a game menu, the pause menu or a text field (renaming lockers or signals) is open, the
--- game shows the mouse cursor or is paused; map hotkeys then belong to the game. On our own open
--- map they always work.
+--- Whether map hotkeys may act now. While a game menu, the pause menu or a text field (renaming
+--- lockers or signals) is open, the game shows the mouse cursor or is paused, and the keys belong
+--- to the game. On our own open map they always work.
+---
+--- An ignored key is logged at Info level (at most every 30 seconds), so a game that shows the
+--- cursor during normal play can be told from the log.
+---@return boolean
 function M.hotkeysAllowed()
     if M.largeOpen or Config.IgnoreKeysInMenus == false then return true end
-    if ue.isCursorVisible() or ue.isPaused() then
-        util.log("Verbose", "hotkey ignored: a game menu or text field is open")
-        return false
+    local cursor, paused = ue.isCursorVisible(), ue.isPaused()
+    if not cursor and not paused then return true end
+    if clock >= nextIgnoredLog then
+        nextIgnoredLog = clock + 30
+        util.log("Info", "map key ignored: the game %s (a menu or text field is open). If this happens"
+            .. " during normal play, set IgnoreKeysInMenus = false in config.lua",
+            cursor and "shows the mouse cursor" or "is paused")
     end
-    return true
+    return false
 end
 
+--- The world map key: opens the map in the game world, closes it anywhere.
+function M.toggleLarge()
+    if M.largeOpen then
+        M.setLargeOpen(false)
+        return
+    end
+    local gameplay, worldName = ue.isGameplayWorld()
+    if gameplay then
+        M.setLargeOpen(true)
+    else
+        util.log("Info", "world map not opened: not in the game world (%s)", tostring(worldName))
+    end
+end
+
+--- Switches the minimap on or off and remembers the choice.
 function M.toggleMinimap()
     M.minimapVisible = not M.minimapVisible
     catalog.set("minimap.visible", M.minimapVisible)
     catalog.save()
 end
 
--- Map pixel under the mouse and the mouse offset inside the map, or nil outside the large map.
+--- The map point under the mouse on the large map.
+---@return number|nil mapX Map pixel X; nil when the mouse is not over the open large map.
+---@return number|nil mapY Map pixel Y.
+---@return number|nil vx Mouse X inside the viewport.
+---@return number|nil vy Mouse Y inside the viewport.
 local function mouseOnMap()
     if not M.largeOpen or not w or not layout or not layout.large or not applied.ox then return nil end
     local mx, my = ue.mousePosition()
@@ -538,7 +697,10 @@ local function mouseOnMap()
     return (vx - applied.ox) / layout.scale, (vy - applied.oy) / layout.scale, vx, vy
 end
 
--- atMouse: keep the map point under the mouse in place (mouse wheel). steps: zoom levels at once.
+--- Zooms the open map: the world map if open, else the minimap (whose zoom is remembered).
+---@param direction number > 0 zooms in, otherwise out.
+---@param atMouse boolean|nil Keep the map point under the mouse in place (mouse wheel).
+---@param steps integer|nil Zoom steps at once (default 1).
 function M.zoom(direction, atMouse, steps)
     local factor = (direction > 0 and Config.ZoomFactor or 1 / Config.ZoomFactor) ^ (steps or 1)
     if M.largeOpen then
@@ -566,6 +728,9 @@ function M.zoom(direction, atMouse, steps)
     needLayout = true
 end
 
+--- Moves the world map's view by `LargeMap.PanStep` of the visible area.
+---@param dx number -1 left, 1 right, 0 none.
+---@param dy number -1 up, 1 down, 0 none.
 function M.pan(dx, dy)
     if not M.largeOpen or not center or not layout then return end
     local step = Config.LargeMap.PanStep / layout.scale
@@ -574,20 +739,13 @@ function M.pan(dx, dy)
     clampCenter()
 end
 
+--- Centres the world map on the player again (on the next tick).
 function M.centerOnPlayer()
     if M.largeOpen then center, drag = nil, nil end
 end
 
-function M.click()
-    if not M.largeOpen or not w then return end
-    local mx, my = ue.mousePosition()
-    if mx and legend.click(mx, my) then
-        M.refreshVisibility()
-        catalog.save()
-    end
-end
-
--- The HUD can be rebuilt (respawn, possession change); remove our tree so it is re-attached to the live one.
+--- Removes our widget tree; the next tick attaches a new one to the live game screen. Used when
+--- the HUD is rebuilt (respawn, possession change).
 function M.detach()
     if w and ue.valid(w.canvas) then
         ue.try("RemoveFromParent", function() w.canvas:RemoveFromParent() end)
@@ -601,12 +759,13 @@ function M.detach()
     legend.reset()
 end
 
--- After a level change the widgets, the pause state and the player list belong to the old world.
+--- Resets everything that belongs to the old world after a level change: widgets, pause and
+--- input state, the view and the player list.
 function M.reset()
     M.detach()
     M.largeOpen = false
     pausedByUs, previousCursor, inputBlocked, inputModeSet = false, nil, false, false
-    ue.setGameInputDisabled(false)   -- forgets the old world's objects (they are no longer valid)
+    ue.forgetInputState()
     restoreInputAt = nil
     wheelBase = nil
     center = nil

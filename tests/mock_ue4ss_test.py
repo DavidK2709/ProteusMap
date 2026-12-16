@@ -102,6 +102,17 @@ class Widget(Obj):
 
     def SetVisibility(self, *args):
         self.visibility = args[-1]
+        self.__dict__.setdefault("vis_history", []).append(args[-1])
+
+    # CheckBox (legend rows): Slate flips the state on every click
+    def IsChecked(self, *_):
+        return self.__dict__.get("checked", False)
+
+    def SetIsChecked(self, *args):
+        self.checked = args[-1]
+
+    def click(self):
+        self.checked = not self.IsChecked()
 
     def SetRenderTranslation(self, *args):
         v = args[-1]
@@ -139,16 +150,17 @@ class Texture(Obj):
 
 
 world = Obj("World", fullname="World /Game/Maps/L_Main.L_Main")
-net_mode = {"value": 0}      # 0 standalone, 2 listen server
-world.GetNetMode = lambda *_: net_mode["value"]
+# No GetNetMode: UWorld::GetNetMode is no UFunction, UE4SS cannot call it.
 pawn = Obj("Pawn")
 pawn.K2_GetActorLocation = lambda *_: T({"X": -337186.0, "Y": 433401.0, "Z": 0.0})
 controller = Obj("PlayerController", Pawn=pawn, bShowMouseCursor=False)
+controller.GetWorld = lambda *_: world
 controller.GetControlRotation = lambda *_: T({"Pitch": 0, "Yaw": 45.0, "Roll": 0})
 wheel = {"key": None}         # "MouseScrollUp" / "MouseScrollDown" for one frame
 controller.WasInputKeyJustPressed = lambda *args: args[-1]["KeyName"] == wheel["key"]
 layers = Widget("CanvasPanel")
 main_screen = Obj("WBP_MainScreen_C", WidgetTree=Obj("WidgetTree"), Layers=layers)
+main_screen.IsInViewport = lambda *_: True
 
 
 class Elem(Obj):
@@ -180,7 +192,7 @@ other_pawn.K2_GetActorLocation = lambda *_: T({"X": -327186.0, "Y": 433401.0, "Z
 other_pawn.K2_GetActorRotation = lambda *_: T({"Pitch": 0, "Yaw": 90.0, "Roll": 0})
 other_state = Obj("PlayerState", PawnPrivate=other_pawn)
 other_state.GetPlayerName = lambda *_: "Buddy"
-game_state = Obj("GameState", PlayerArray=TArray([own_state, other_state]))
+game_state = Obj("GameState", PlayerArray=TArray([own_state]))   # Buddy joins later
 world.props["GameState"] = game_state
 language = {"value": "de-DE"}
 
@@ -189,9 +201,14 @@ paused = {"value": False}
 missing_textures = []
 
 
+imports = {}
+
+
 class RenderLib(Obj):
     def ImportFileAsTexture2D(self, *args):
         path = args[-1]
+        key = os.path.basename(path)
+        imports[key] = imports.get(key, 0) + 1
         if not os.path.exists(path):
             missing_textures.append(path)
             return None
@@ -237,12 +254,21 @@ class Statics(Obj):
         return paused["value"]
 
 
+standalone = {"value": False}   # Subnautica 2 runs a listen server even alone
+
+
+class SystemLib(Obj):
+    def IsStandalone(self, *_):
+        return standalone["value"]
+
+
 libs = {
     "/Script/Engine.Default__KismetRenderingLibrary": RenderLib("RenderLib"),
     "/Script/UMG.Default__WidgetLayoutLibrary": LayoutLib("LayoutLib"),
     "/Script/Engine.Default__GameplayStatics": Statics("Statics"),
     "/Script/Engine.Default__KismetInternationalizationLibrary": IntlLib("IntlLib"),
     "/Script/UMG.Default__WidgetBlueprintLibrary": WidgetLib("WidgetLib"),
+    "/Script/Engine.Default__KismetSystemLibrary": SystemLib("SystemLib"),
 }
 
 
@@ -267,6 +293,8 @@ g = lua.globals()
 g.StaticFindObject = static_find
 g.StaticConstructObject = construct
 g.FindFirstOf = lambda name: main_screen if name == "WBP_MainScreen_C" else None
+screens = {"WBP_MainScreen_C": [main_screen]}
+g.FindAllOf = lambda name: lua.table_from(screens[name]) if name in screens else None
 def register_key(key, a, b=None):
     mods = tuple(a.values()) if b is not None else ()
     binds[(key,) + mods] = b or a
@@ -294,7 +322,15 @@ lua.execute(f"""
     Key = setmetatable({{}}, {{ __index = function(_, k) return k end }})
     ModifierKey = {{ SHIFT = "SHIFT", CONTROL = "CONTROL", ALT = "ALT" }}
 """)
-uehelpers = T({"GetWorld": lambda: world, "GetPlayerController": lambda: controller})
+controller_lookups = {"count": 0}
+
+
+def get_player_controller():
+    controller_lookups["count"] += 1
+    return controller
+
+
+uehelpers = T({"GetWorld": lambda: world, "GetPlayerController": get_player_controller})
 g._UEH = uehelpers
 lua.execute("package.preload.UEHelpers = function() return _UEH end")
 
@@ -326,8 +362,17 @@ def last_call(obj, name):
     return calls[-1] if calls else None
 
 
+def keeper_images():
+    """Images in the texture keeper (a hidden panel attached with z-order -1) only hold textures."""
+    keepers = [o for o in Obj._all if isinstance(o, Widget) and o.kind == "CanvasPanel" and o.slot
+               and ("SetZOrder", (-1,)) in o.slot.calls]
+    return {id(c) for k in keepers for c in k.children}
+
+
 def widgets_with_texture(fragment):
-    return [o for o in Obj._all if isinstance(o, Widget) and o.texture is not None and fragment in o.texture.path.replace("\\", "/")]
+    kept = keeper_images()
+    return [o for o in Obj._all if isinstance(o, Widget) and o.texture is not None and id(o) not in kept
+            and fragment in o.texture.path.replace("\\", "/")]
 
 
 def screen_pos_of(widget):
@@ -354,6 +399,12 @@ check.failed = False
 
 if os.environ.get("HDEBUG"):
     lua.execute(f'package.loaded["proteus.util"].init([[{SCRIPTS}]], "Verbose")')
+world.props["fullname"] = "World /Game/Maps/MainMenu.MainMenu"
+tick(100)
+waiting = [l for l in log_lines if "waiting for the game world" in l]
+check(len(waiting) == 1 and "MainMenu" in waiting[0] and not layers.children,
+      f"outside the game world: no overlay, the wait is logged once ({len(waiting)})")
+world.props["fullname"] = "World /Game/Maps/L_Main.L_Main"
 tick(40)
 if os.environ.get("HDEBUG"):
     print("\n".join(log_lines[-30:]))
@@ -369,6 +420,18 @@ px, py = screen_pos_of(player)
 check(abs(px + 8 - (mini.slot.pos[0] + 140)) < 1 and abs(py + 8 - (mini.slot.pos[1] + 140)) < 1,
       f"player centred on minimap ({px + 8:.1f},{py + 8:.1f})")
 check(player.angle == 45.0, "player arrow rotated to camera yaw")
+respawned = Obj("Pawn")
+respawned.K2_GetActorLocation = lambda *_: T({"X": -333186.0, "Y": 433401.0, "Z": 0.0})
+before_shift = content_translation = layers.children[0].children[2].children[1].translation
+controller.props["Pawn"] = respawned
+tick(1)
+check(layers.children[0].children[2].children[1].translation != before_shift, "a new pawn (respawn) is followed on the next tick")
+controller.props["Pawn"] = pawn
+tick(1)
+lookups_before = controller_lookups["count"]
+tick(30)
+check(controller_lookups["count"] - lookups_before <= 30,
+      f"player controller looked up at most once per tick ({controller_lookups['count'] - lookups_before} in 30)")
 
 press("M")
 tick(3)
@@ -389,17 +452,41 @@ tick(2)
 tip = [o for o in canvas.children if o.texture and "tooltips" in o.texture.path]
 check(len(tip) == 1 and tip[0].visibility == 3, f"tooltip shown when hovering the lifepod {len(life)} {mx},{my} {[(t.visibility, t.texture and t.texture.path) for t in tip]}")
 check(len(tip) == 1 and "tooltips/de/" in tip[0].texture.path.replace("\\", "/"), "game language de picks German tooltips")
+kept = [o for o in Obj._all if id(o) in keeper_images()]
+check(any(o.texture and "tooltips" in o.texture.path for o in kept),
+      "texture keeper holds the tooltip texture (it survives showing another tooltip)")
 
 wreck_rows = [o for o in canvas.children if o.texture and o.texture.path.endswith("cat_wrecks.png")]
 check("labels/de/" in wreck_rows[0].texture.path.replace("\\", "/"), "German legend labels")
 lx, ly = wreck_rows[0].slot.pos
 mouse["x"], mouse["y"] = lx + 5, ly + 5
-press("LEFT_MOUSE_BUTTON")
+check(not any(k[0] == "LEFT_MOUSE_BUTTON" for k in binds), "no key binding on the left mouse button")
+
+
+def checkbox_at(x, y):
+    """The legend checkbox whose row covers a screen point."""
+    for o in canvas.children:
+        if o.kind == "CheckBox" and o.slot:
+            (bx, by), (bw, bh) = o.slot.pos, o.slot.size
+            if bx <= x <= bx + bw and by <= y <= by + bh:
+                return o
+    return None
+
+
+wreck_box = checkbox_at(lx + 5, ly + 5)
+check(wreck_box is not None and wreck_box.visibility == 0 and wreck_box.IsChecked() is False,
+      "an unchecked, clickable checkbox lies over the hidden Wrecks row")
+wreck_box.click()
 tick(1)
 wreck_markers = [m for m in widgets_with_texture("assets/icons/wrecks.png") if m.slot and m.slot.size[0] == 22]
 check(all(m.visibility == 3 for m in wreck_markers), "clicking the Wrecks row shows wreck markers")
 state = open(os.path.join(state_dir, "Subnautica2", "Saved", "ProteusMap.cfg")).read()
 check("category.wrecks=1" in state, "category choice persisted")
+toggles_before = state
+wreck_box.click(); wreck_box.click()
+tick(1)
+check(open(os.path.join(state_dir, "Subnautica2", "Saved", "ProteusMap.cfg")).read() == toggles_before,
+      "two clicks between ticks cancel out")
 
 viewport = mini
 content = viewport.children[1]   # water, content
@@ -458,10 +545,16 @@ tick(2)
 check(content.translation == offset_after, "a press on the legend does not drag")
 drag_button.pressed = False
 tick(1)
+check("category.wrecks=1" in open(os.path.join(state_dir, "Subnautica2", "Saved", "ProteusMap.cfg")).read(),
+      "a press of the mouse catcher does not toggle rows that have a checkbox")
 press("RIGHT_ARROW"); tick(1)
 press("C"); tick(1)
+history_before = len(content.vis_history)
 press("M"); tick(2)
 check(paused["value"] is False, "closing the large map unpauses")
+check(content.vis_history[history_before:][-2:] == [2, 3],
+      f"closing rebuilds the map content (hidden and shown in one tick): {content.vis_history[history_before:]}")
+check(wreck_box.visibility == 2, "legend checkboxes off with the map closed")
 check(last_call(pawn, "EnableInput") is not None and last_call(controller, "EnableInput") is not None,
       "pawn and controller input enabled again")
 check(wheel_catcher().visibility == 2, "wheel catcher off with the map closed")
@@ -476,6 +569,8 @@ check("minimap.zoom=5.000" in open(os.path.join(state_dir, "Subnautica2", "Saved
 controller.props["bShowMouseCursor"] = True
 press("M"); tick(2)
 check(paused["value"] is False and mini.slot.size == (280, 280), "M ignored while a game menu shows the cursor")
+check(any("[Info] map key ignored: the game shows the mouse cursor" in l for l in log_lines),
+      "an ignored map key is logged at Info level, with the IgnoreKeysInMenus hint")
 press("H"); tick(1)
 check(layers.children[0].visibility == 4, "H ignored while a game menu shows the cursor")
 controller.props["bShowMouseCursor"] = False
@@ -486,6 +581,8 @@ paused["value"] = False
 tick(1)
 
 # --- other players (minimap): Buddy is 10000 units (250 map px) east of us
+game_state.props["PlayerArray"] = TArray([own_state, other_state])
+tick(2)
 own_arrow = player
 other_arrows = [o for o in widgets_with_texture("assets/player.png") if o is not own_arrow]
 check(len(other_arrows) == 1 and other_arrows[0].visibility == 3, "other player arrow shown")
@@ -495,6 +592,12 @@ if other_arrows:
     check(abs(dx - 250 * scale) < 0.5 and other_arrows[0].angle == 90.0,
           f"other player placed and rotated ({dx:.2f} vs {250 * scale:.2f})")
 
+other_pawn.K2_GetActorLocation = lambda *_: T({"X": -323186.0, "Y": 433401.0, "Z": 0.0})
+before_move = other_arrows[0].translation if other_arrows else None
+tick(1)
+check(other_arrows and other_arrows[0].translation != before_move, "other player's position is read fresh every tick")
+other_pawn.K2_GetActorLocation = lambda *_: T({"X": -327186.0, "Y": 433401.0, "Z": 0.0})
+check(last_call(other_state, "GetPawn") is None, "pawns come from PawnPrivate, no GetPawn call")
 press("M"); tick(2)
 check(len(widgets_with_texture("assets/font/66.png")) >= 1, "player name drawn with the bitmap font (B)")
 other_state.props["PawnPrivate"] = None
@@ -504,31 +607,66 @@ other_state.props["PawnPrivate"] = other_pawn
 
 press("M"); tick(2)
 
-# --- Subnautica 2 hosts a listen server even alone: one player counts as single player
-net_mode["value"] = 2
+# --- Subnautica 2 hosts a listen server even alone: the player list decides
 game_state.props["PlayerArray"] = TArray([own_state])
 press("M"); tick(2)
-check(paused["value"] is True and input_mode["value"] == "GameAndUI", "listen server with only you pauses")
+check(paused["value"] is True and input_mode["value"] == "GameAndUI", "alone in the session: the world map pauses")
 press("M"); tick(4)
 game_state.props["PlayerArray"] = TArray([own_state, other_state])
 press("M"); tick(2)
 check(paused["value"] is False and input_mode["value"] == "UIOnly",
       f"real multiplayer keeps running and keeps clicks from the game ({input_mode['value']})")
+check(any("world map opened (multiplayer, game running)" in l for l in log_lines), "multiplayer named in the log")
 press("M"); tick(4)
 check(input_mode["value"] == "GameOnly", "multiplayer: input mode restored")
-net_mode["value"] = 0
+
+game_state.props["PlayerArray"] = TArray([own_state])
+press("M"); tick(2)
+check(paused["value"] is True, "map opened alone pauses")
+game_state.props["PlayerArray"] = TArray([own_state, other_state])
+tick(40)
+check(paused["value"] is False and input_mode["value"] == "UIOnly",
+      f"a player joining while the map is open resumes the game ({paused['value']}, {input_mode['value']})")
+press("M"); tick(4)
+
+game_state.props["PlayerArray"] = None
+press("M"); tick(2)
+check(paused["value"] is False, "player list unreadable on a listen server: no pause")
+press("M"); tick(4)
+standalone["value"] = True
+press("M"); tick(2)
+check(paused["value"] is True, "player list unreadable in a standalone game: pauses")
+press("M"); tick(4)
+standalone["value"] = False
+game_state.props["PlayerArray"] = TArray([own_state, other_state])
 
 language["value"] = "en-US"
 hooks["LoadMap"]()
 layers.children.clear()
 tick(40)
 check(len(layers.children) == 1, "re-attached after level change")
+check(imports.get("map.jpg") == 2, f"new widget tree imports its textures again ({imports.get('map.jpg')})")
 press("M"); tick(2)
 rows = [o for o in layers.children[0].children if o.texture and o.texture.path.endswith("cat_wrecks.png")]
 check(rows and "labels/en/" in rows[0].texture.path.replace("\\", "/"), "language follows the game after a level change")
 press("M"); tick(1)
 press("H"); tick(1)
 check(layers.children[0].visibility == 2, "H hides the minimap")
+press("H"); tick(1)
+
+# --- the game rebuilds its HUD: a new live screen exists while the old one is not freed yet
+layers2 = Widget("CanvasPanel")
+main2 = Obj("WBP_MainScreen_C", WidgetTree=Obj("WidgetTree"), Layers=layers2)
+main2.IsInViewport = lambda *_: True
+main_screen.IsInViewport = lambda *_: False
+screens["WBP_MainScreen_C"] = [main_screen, main2]
+old_canvas = layers.children[0]
+tick(40)
+check(len(layers2.children) == 1 and old_canvas.valid_flag is False,
+      "overlay leaves a replaced HUD and moves to the live one")
+attached_to = layers2.children[0] if layers2.children else None
+tick(40)
+check(len(layers2.children) == 1 and layers2.children[0] is attached_to, "no re-attach loop while both screens exist")
 
 errors = [l for l in log_lines if "[Error]" in l or "[Warning]" in l]
 check(not errors, "no errors or warnings logged" + ("".join("\n    " + e.strip() for e in errors)))
