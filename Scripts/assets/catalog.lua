@@ -3,6 +3,7 @@
 return {
     pinWidth = 64,
     pinHeight = 84,
+    badgeIcon = 0.6,
     languages = { "en", "de" },
     groups = {
         {
@@ -113,6 +114,22 @@ return {
                 de = {
                     path = "assets/labels/de/group_map.png",
                     w = 39,
+                    h = 10,
+                },
+            },
+        },
+        {
+            key = "signals",
+            title = "Signals",
+            labels = {
+                en = {
+                    path = "assets/labels/en/group_signals.png",
+                    w = 50,
+                    h = 10,
+                },
+                de = {
+                    path = "assets/labels/de/group_signals.png",
+                    w = 49,
                     h = 10,
                 },
             },
@@ -402,6 +419,130 @@ return {
             },
         },
         {
+            key = "regions",
+            title = "Region Names",
+            group = "map",
+            default = true,
+            icon = "assets/icons/regions.png",
+            labels = {
+                en = {
+                    path = "assets/labels/en/cat_regions.png",
+                    w = 100,
+                    h = 16,
+                },
+                de = {
+                    path = "assets/labels/de/cat_regions.png",
+                    w = 103,
+                    h = 16,
+                },
+            },
+        },
+        {
+            key = "vehicles",
+            title = "Vehicles",
+            group = "signals",
+            default = true,
+            icon = "assets/icons/vehicles.png",
+            labels = {
+                en = {
+                    path = "assets/labels/en/cat_vehicles.png",
+                    w = 60,
+                    h = 13,
+                },
+                de = {
+                    path = "assets/labels/de/cat_vehicles.png",
+                    w = 74,
+                    h = 16,
+                },
+            },
+            badge = "assets/signals/vehicles.png",
+            glyph = "assets/signals/vehicles_glyph.png",
+        },
+        {
+            key = "chassis",
+            title = "Chassis",
+            group = "signals",
+            default = true,
+            icon = "assets/icons/chassis.png",
+            labels = {
+                en = {
+                    path = "assets/labels/en/cat_chassis.png",
+                    w = 56,
+                    h = 13,
+                },
+                de = {
+                    path = "assets/labels/en/cat_chassis.png",
+                    w = 56,
+                    h = 13,
+                },
+            },
+            badge = "assets/signals/chassis.png",
+            glyph = "assets/signals/chassis_glyph.png",
+        },
+        {
+            key = "bases",
+            title = "Your Bases",
+            group = "signals",
+            default = true,
+            icon = "assets/icons/bases.png",
+            labels = {
+                en = {
+                    path = "assets/labels/en/cat_bases.png",
+                    w = 79,
+                    h = 12,
+                },
+                de = {
+                    path = "assets/labels/de/cat_bases.png",
+                    w = 93,
+                    h = 16,
+                },
+            },
+            badge = "assets/signals/bases.png",
+            glyph = "assets/signals/bases_glyph.png",
+        },
+        {
+            key = "beacons",
+            title = "Beacons",
+            group = "signals",
+            default = true,
+            icon = "assets/icons/beacons.png",
+            labels = {
+                en = {
+                    path = "assets/labels/en/cat_beacons.png",
+                    w = 60,
+                    h = 12,
+                },
+                de = {
+                    path = "assets/labels/de/cat_beacons.png",
+                    w = 40,
+                    h = 16,
+                },
+            },
+            badge = "assets/signals/beacons.png",
+            glyph = "assets/signals/beacons_glyph.png",
+        },
+        {
+            key = "othersignals",
+            title = "Other Signals",
+            group = "signals",
+            default = true,
+            icon = "assets/icons/othersignals.png",
+            labels = {
+                en = {
+                    path = "assets/labels/en/cat_othersignals.png",
+                    w = 94,
+                    h = 16,
+                },
+                de = {
+                    path = "assets/labels/de/cat_othersignals.png",
+                    w = 109,
+                    h = 16,
+                },
+            },
+            badge = "assets/signals/othersignals.png",
+            glyph = "assets/signals/othersignals_glyph.png",
+        },
+        {
             key = "players",
             title = "Players",
             group = "multiplayer",
@@ -424,9 +565,11 @@ return {
     strings = {
         en = {
             player_stale = "%s (last seen)",
+            clock_day = "Day %d",
         },
         de = {
             player_stale = "%s (zuletzt gesehen)",
+            clock_day = "Tag %d",
         },
     },
     font = {

@@ -1,4 +1,4 @@
-"""Renders docs/preview.jpg: the map with every marker category and biome label, plus the legend.
+"""Renders docs/preview.jpg: the map with every marker category, region and biome label, plus the legend.
 
 usage: python render_preview.py [language]      (default: en)
 """
@@ -42,7 +42,7 @@ def main():
     canvas = Image.open(os.path.join(SCRIPTS, "data", "map.jpg")).convert("RGBA")
     canvas = canvas.resize((int(canvas.width * SCALE), int(canvas.height * SCALE)), Image.LANCZOS)
 
-    for b in map(label_of, lua_table("data/biomes.lua")):
+    for b in map(label_of, lua_table("data/regions.lua") + lua_table("data/biomes.lua")):
         label = Image.open(os.path.join(SCRIPTS, b["label"])).resize((int(b["labelW"]), int(b["labelH"])), Image.LANCZOS)
         canvas.alpha_composite(label, (int(b["x"] * SCALE - label.width / 2), int(b["y"] * SCALE - label.height / 2)))
     for p in lua_table("data/pois.lua"):

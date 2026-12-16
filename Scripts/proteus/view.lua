@@ -1,17 +1,21 @@
 --- Minimap and large world map. Both share one widget tree:
 ---
----     canvas (fullscreen) > dim, frame, viewport (clipped) > water, content > map, biome labels,
----                                                           markers, other players, player
----                         > tooltip, legend, mouse catcher, texture keeper
+---     canvas (fullscreen) > dim, frame, viewport (clipped) > water, content > map, region labels,
+---                                                           biome labels, markers, signals,
+---                                                           other players, player
+---                         > info lines (location, clock), tooltip, legend, mouse catcher,
+---                           texture keeper
 ---
 --- A layout (zoom, mode, screen size) positions everything inside `content` once; per tick only
---- the content offset and the player arrows move, all as render transforms.
+--- the content offset, the player arrows and the signals move, all as render transforms.
 local ue = require("proteus.ue")
 local util = require("proteus.util")
 local catalog = require("proteus.catalog")
 local legend = require("proteus.legend")
 local text = require("proteus.text")
 local players = require("proteus.players")
+local signals = require("proteus.signals")
+local location = require("proteus.location")
 
 ---@class Layout Geometry of the current mode, in Slate units.
 ---@field large boolean World map (true) or minimap.
@@ -37,6 +41,10 @@ local STALE_ALPHA = 0.45          -- opacity of players whose position is only t
 local INPUT_RESTORE_DELAY = 0.1   -- seconds after closing before the game gets its input mode back
 local WHEEL_MAX_STEPS = 4         -- zoom steps per tick at most, however fast the wheel turns
 local WHEEL_SANE = 2000           -- larger scroll jumps are layout resets, not the wheel
+local INFO_INTERVAL = 0.5         -- seconds between updates of the info lines below the minimap
+local INFO_SIZE = 13              -- font size of the info lines
+local INFO_GAP = 2                -- space between the frame and the info lines, and between lines
+local CLOCK_RETRY = 10            -- seconds between attempts while the game clock cannot be read
 
 ---@type ProteusConfig
 local Config
@@ -60,6 +68,8 @@ local hovered = nil        -- marker under the mouse
 local tooltipShown = false
 local clock = 0
 local nextIgnoredLog = 0   -- clock time from which an ignored hotkey is logged again
+local nextInfoUpdate = 0
+local clockFailures, nextClockTry = 0, 0
 
 --- Reads the settings and the remembered minimap state.
 ---@param config ProteusConfig
@@ -68,6 +78,7 @@ function M.init(config)
     legend.init(config)
     text.init(catalog.font)
     players.init(config.OtherPlayers)
+    signals.init(config.Signals)
     zoom.mini = catalog.getNumber("minimap.zoom", Config.Minimap.Zoom)
     zoom.large = Config.LargeMap.Zoom or 1
     M.minimapVisible = catalog.getFlag("minimap.visible", Config.Minimap.Enabled)
@@ -81,6 +92,11 @@ end
 ---@return boolean
 local function othersEnabled()
     return Config.OtherPlayers.Enabled ~= false
+end
+
+---@return boolean
+local function signalsEnabled()
+    return Config.Signals.Enabled ~= false
 end
 
 ---@return string lang Configured language, or the game's language for "auto".
@@ -107,7 +123,8 @@ local function attach()
     local ok, err = pcall(function()
         local pixel = ue.texture("assets/pixel.png")
         local style = Config.Style
-        local built = { host = host, canvas = canvas, outer = outer, ownerKey = ownerKey, markers = {}, biomes = {}, others = {} }
+        local built = { host = host, canvas = canvas, outer = outer, ownerKey = ownerKey,
+                        markers = {}, biomes = {}, regions = {}, others = {}, signals = {} }
 
         built.dim, built.dimSlot = ue.newImage(canvas, outer, pixel, { R = 0, G = 0, B = 0, A = Config.LargeMap.DimOpacity }, 0)
         ue.fill(built.dimSlot, 0)
@@ -124,6 +141,11 @@ local function attach()
         ue.show(built.content, true)
         built.map, built.mapSlot = ue.newImage(built.content, outer, ue.texture(catalog.map.image), WHITE, 0)
 
+        -- Region labels first: at the same z-order, biome labels are drawn on top of them.
+        for i, region in ipairs(catalog.regions) do
+            local image, slot = ue.newImage(built.content, outer, ue.texture(region.label), WHITE, 1)
+            built.regions[i] = { image = image, slot = slot, data = region, shown = true }
+        end
         for i, biome in ipairs(catalog.biomes) do
             local image, slot = ue.newImage(built.content, outer, ue.texture(biome.label), WHITE, 1)
             built.biomes[i] = { image = image, slot = slot, data = biome, shown = true }
@@ -136,6 +158,12 @@ local function attach()
         built.player, built.playerSlot = ue.newImage(built.content, outer, ue.texture("assets/player.png"), Config.Player.Color, 10)
         built.tooltip, built.tooltipSlot = ue.newImage(canvas, outer, nil, WHITE, 40)
         ue.show(built.tooltip, false)
+        built.location = text.new(canvas, outer, 15)
+        built.clock = text.new(canvas, outer, 16)
+        for _, line in pairs({ location = built.location, clock = built.clock }) do
+            line:show(false)
+            line:opacity(Config.Minimap.Opacity or 1)
+        end
 
         legend.build(canvas, outer, pixel)
         if Config.LargeMap.MouseWheelZoom ~= false or Config.LargeMap.MouseDrag ~= false then
@@ -191,7 +219,19 @@ local function computeLayout()
     return l
 end
 
---- Shows or hides markers and biome labels according to the legend and the minimap settings.
+--- Shows or hides label images (biome or region names) as a group.
+---@param items table[] `{ image, shown }` entries.
+---@param visible boolean
+local function showLabels(items, visible)
+    for _, item in ipairs(items) do
+        if item.shown ~= visible then
+            ue.show(item.image, visible)
+            item.shown = visible
+        end
+    end
+end
+
+--- Shows or hides markers, biome and region names according to the legend and the minimap settings.
 function M.refreshVisibility()
     if not w or not layout then return end
     local markersAllowed = layout.large or Config.Minimap.ShowMarkers
@@ -202,13 +242,8 @@ function M.refreshVisibility()
             marker.shown = visible
         end
     end
-    local biomesVisible = catalog.biomesVisible() and (layout.large or Config.Minimap.ShowBiomeNames)
-    for _, biome in ipairs(w.biomes) do
-        if biome.shown ~= biomesVisible then
-            ue.show(biome.image, biomesVisible)
-            biome.shown = biomesVisible
-        end
-    end
+    showLabels(w.biomes, catalog.biomesVisible() and (layout.large or Config.Minimap.ShowBiomeNames == true))
+    showLabels(w.regions, catalog.regionsVisible() and (layout.large or Config.Minimap.ShowRegionNames == true))
     legend.refresh()
 end
 
@@ -226,9 +261,11 @@ local function applyLayout(l)
         local p = marker.point
         ue.place(marker.slot, p.x * l.scale - l.markerW / 2, p.y * l.scale - l.markerH, l.markerW, l.markerH)
     end
-    for _, biome in ipairs(w.biomes) do
-        local b = biome.data
-        ue.place(biome.slot, b.x * l.scale - b.labelW / 2, b.y * l.scale - b.labelH / 2, b.labelW, b.labelH)
+    for _, list in ipairs({ w.regions, w.biomes }) do
+        for _, item in ipairs(list) do
+            local d = item.data
+            ue.place(item.slot, d.x * l.scale - d.labelW / 2, d.y * l.scale - d.labelH / 2, d.labelW, d.labelH)
+        end
     end
     ue.place(w.playerSlot, 0, 0, l.playerSize, l.playerSize)
     -- Slate caches what it drew. Pins that leave the clipped viewport (world map -> minimap) are
@@ -251,6 +288,7 @@ local function applyLayout(l)
     legend.layout(l)
     applied = {}
     for _, item in ipairs(w.others) do item.applied = {} end
+    for _, item in ipairs(w.signals) do item.applied = {} end
     layout = l
     M.refreshVisibility()
 end
@@ -504,6 +542,101 @@ local function note(kind, value, fmt, ...)
     util.log("Info", fmt, ...)
 end
 
+-- Signals ---------------------------------------------------------------------------------------
+
+--- Hides the signal badges (and names) from index `from` on.
+---@param from integer
+local function hideSignals(from)
+    for i = from, #w.signals do
+        local item = w.signals[i]
+        if item.shown then
+            ue.show(item.badge, false)
+            ue.show(item.icon, false)
+            if item.label then item.label:show(false) end
+            item.shown = false
+        end
+    end
+end
+
+--- Points a pooled badge at a signal: the badge of its category with the game's icon for its kind
+--- on top (the category glyph when the game has none), tinted with the colour set in the game.
+---@param item table
+---@param s SignalEntry
+local function dressSignal(item, s)
+    local category = s.category
+    if item.categoryKey ~= category.key then
+        ue.brush(item.badge, ue.texture(category.badge))
+        item.categoryKey, item.path = category.key, nil
+    end
+    local path = s.path or ""
+    if item.path ~= path then
+        item.path = path
+        local icon = nil
+        if Config.Signals.GameIcons ~= false and s.path then
+            icon = ue.pingIcon(s.path)
+            if not icon then note("icon " .. s.kind, true, "signals: no game icon for %s, the mod's own is used", s.kind) end
+        end
+        ue.brush(item.icon, icon or ue.texture(category.glyph))
+    end
+    if item.color ~= s.color then
+        ue.tint(item.icon, s.color or WHITE)
+        item.color = s.color
+    end
+end
+
+--- Draws one badge (and optionally a name) per signal of a shown category; widgets are pooled.
+---@param l Layout
+local function updateSignals(l)
+    local cfg = Config.Signals
+    if not l.large and cfg.ShowOnMinimap == false then
+        hideSignals(1)
+        return
+    end
+    local showNames = l.large and cfg.ShowNames ~= false or (not l.large and cfg.MinimapNames == true)
+    local size = l.large and (cfg.Size or 22) or (cfg.MinimapSize or 16)
+    local iconSize = size * catalog.badgeIcon
+    local used = 0
+    for _, s in ipairs(signals.list) do
+        if s.category.visible then
+            used = used + 1
+            local item = w.signals[used]
+            if not item then
+                local badge, badgeSlot = ue.newImage(w.content, w.outer, nil, WHITE, 5)
+                local icon, iconSlot = ue.newImage(w.content, w.outer, nil, WHITE, 6)
+                item = { badge = badge, badgeSlot = badgeSlot, icon = icon, iconSlot = iconSlot,
+                         label = text.new(w.content, w.outer, 7), shown = true, applied = {} }
+                w.signals[used] = item
+            end
+            if not item.shown then
+                ue.show(item.badge, true)
+                ue.show(item.icon, true)
+                item.shown = true
+            end
+            dressSignal(item, s)
+            if item.size ~= size then
+                ue.place(item.badgeSlot, 0, 0, size, size)
+                ue.place(item.iconSlot, (size - iconSize) / 2, (size - iconSize) / 2, iconSize, iconSize)
+                item.size = size
+            end
+            local a = item.applied
+            local ax, ay = s.x * l.scale - size / 2, s.y * l.scale - size / 2
+            if not a.ax or math.abs(ax - a.ax) > EPSILON or math.abs(ay - a.ay) > EPSILON then
+                ue.translate(item.badge, ax, ay)
+                ue.translate(item.icon, ax, ay)
+                a.ax, a.ay = ax, ay
+            end
+            if item.label then
+                item.label:show(showNames and s.name ~= "")
+                if showNames then
+                    local _, lh = item.label:set(s.name, 12)
+                    item.label:move(ax + size + 2, ay + size / 2 - lh / 2)
+                end
+            end
+        end
+    end
+    hideSignals(used + 1)
+end
+
 --- A player joined while the world map is open and the game is paused by us: resume, so the
 --- session does not stay frozen for them, and keep clicks and keys from the game from now on.
 local function resumeForJoiners()
@@ -512,6 +645,76 @@ local function resumeForJoiners()
     pausedByUs = false
     if inputModeSet then inputModeSet = ue.setMapInputMode(true, true, w and w.canvas or nil) end
     util.log("Info", "another player joined, game resumed")
+end
+
+--- The clock line: "Tag 72 · 01:18", or "Day 72 · 1:18 AM" with `Minimap.ClockFormat = "12h"`.
+--- After three failed reads it only tries again every `CLOCK_RETRY` seconds (logged once).
+---@param now number Mod clock in seconds.
+---@return string|nil line nil while the game clock cannot be read.
+local function clockLine(now)
+    if now < nextClockTry then return nil end
+    local day, hour, minute = ue.gameClock()
+    if not day then
+        clockFailures = clockFailures + 1
+        if clockFailures >= 3 then
+            nextClockTry = now + CLOCK_RETRY
+            note("clock", false, "game clock not readable, the day and time line stays hidden")
+        end
+        return nil
+    end
+    clockFailures = 0
+    note("clock", true, "game clock: day %d, %02d:%02d", day, hour, minute)
+    local time
+    if Config.Minimap.ClockFormat == "12h" then
+        local h12 = hour % 12
+        time = string.format("%d:%02d %s", h12 == 0 and 12 or h12, minute, hour < 12 and "AM" or "PM")
+    else
+        time = string.format("%02d:%02d", hour, minute)
+    end
+    return catalog.text("clock_day", day) .. " · " .. time
+end
+
+--- The info lines below the minimap (above it for a bottom anchor), top to bottom: region and
+--- biome of the player, then the game's day and time. Updated twice a second, hidden on the world
+--- map. A line without content (outside every biome, clock unreadable) or switched off
+--- (`Minimap.ShowLocation`, `Minimap.ShowClock`) leaves no gap.
+---@param now number Mod clock in seconds.
+---@param px number Player map pixel X.
+---@param py number Player map pixel Y.
+local function updateInfoLines(now, px, py)
+    if not w.location and not w.clock then return end
+    if layout.large then
+        if w.location then w.location:show(false) end
+        if w.clock then w.clock:show(false) end
+        return
+    end
+    if now < nextInfoUpdate and w.infoLayout == layout then return end
+    nextInfoUpdate = now + INFO_INTERVAL
+    w.infoLayout = layout
+
+    local lines = {
+        { label = w.location, content = w.location and Config.Minimap.ShowLocation ~= false and location.describe(px, py) or nil },
+        { label = w.clock, content = w.clock and Config.Minimap.ShowClock ~= false and clockLine(now) or nil },
+    }
+    local shown, total = {}, 0
+    for _, line in ipairs(lines) do
+        if line.content then
+            line.w, line.h = line.label:set(line.content, INFO_SIZE)
+            total = total + line.h + INFO_GAP
+            shown[#shown + 1] = line
+        elseif line.label then
+            line.label:show(false)
+        end
+    end
+    local border = Config.Style.BorderThickness
+    local bottom = Config.Minimap.Anchor == "BottomLeft" or Config.Minimap.Anchor == "BottomRight"
+    local y = bottom and (layout.y - border - total) or (layout.y + layout.h + border + INFO_GAP)
+    for _, line in ipairs(shown) do
+        local x = util.clamp(layout.x + (layout.w - line.w) / 2, 4, math.max(4, screenW - line.w - 4))
+        line.label:move(x, y)
+        line.label:show(true)
+        y = y + line.h + INFO_GAP
+    end
 end
 
 --- One update, called by the game-thread loop in main.lua. Attaches the overlay when needed,
@@ -592,7 +795,12 @@ function M.tick(now)
         ue.rotate(w.player, yaw)
         applied.yaw = yaw
     end
+    updateInfoLines(now, px, py)
 
+    if signalsEnabled() then
+        signals.update(now)
+        updateSignals(layout)
+    end
     if othersEnabled() then
         players.update(now)
         updateOthers(layout)
@@ -770,6 +978,9 @@ function M.reset()
     wheelBase = nil
     center = nil
     players.reset()
+    signals.reset()
+    location.reset()
+    clockFailures, nextClockTry = 0, 0
 end
 
 return M

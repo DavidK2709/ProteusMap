@@ -1,5 +1,5 @@
-"""Draws the mod's own UI assets: category pins, player arrow, legend labels per language and the
-bitmap font used for text that only exists at runtime (player names).
+"""Draws the mod's own UI assets: category pins, signal badges, player arrow, legend labels per
+language and the bitmap font used for text that only exists at runtime (player and signal names).
 
 Output: Scripts/assets/ and Scripts/assets/catalog.lua
 """
@@ -9,13 +9,16 @@ import shutil
 
 from PIL import Image, ImageDraw
 
-from catalog import CATEGORIES, GROUPS
+from catalog import CATEGORIES, GROUPS, SIGNAL_GROUP
 from common import SCRIPTS, TEXT_SCALE, font, render_text, write_lua
 from i18n import BASE, Translator, languages
 
 OUT = os.path.join(SCRIPTS, "assets")
 SS = 4                       # supersampling factor
 PIN_W, PIN_H = 64, 84        # final pin size; the tip is at the bottom centre
+BADGE = 64                   # signal badge size; the position is at its centre
+BADGE_ICON = 0.6             # share of the badge the signal icon covers
+BADGE_INSIDE = (8, 20, 30, 235)
 WHITE = (255, 255, 255, 255)
 
 # Bitmap font: one outlined glyph per PNG, drawn at FONT_SIZE and scaled in-game.
@@ -109,6 +112,43 @@ def draw_glyph(d, kind, cx, cy, g, bg):
         d.rectangle((cx - g * 0.85, cy - g * 0.55, cx + g * 0.85, cy - g * 0.25), fill=WHITE)
         d.rectangle((cx - g * 0.85, cy - g * 0.05, cx + g * 0.45, cy + g * 0.25), fill=WHITE)
         d.rectangle((cx - g * 0.85, cy + g * 0.45, cx + g * 0.65, cy + g * 0.75), fill=WHITE)
+    elif kind == "region":
+        # An outlined area with a smaller one inside: a region made of biomes.
+        outer = [(cx - g * 0.95, cy - g * 0.35), (cx - g * 0.25, cy - g * 0.95), (cx + g * 0.9, cy - g * 0.6),
+                 (cx + g * 0.75, cy + g * 0.75), (cx - g * 0.55, cy + g * 0.9)]
+        d.polygon(outer, outline=WHITE, width=lw)
+        d.polygon(poly(cx, cy + g * 0.05, g * 0.32, 5, -90), fill=WHITE)
+    elif kind == "vehicle":
+        # A submarine from the side: hull with a window, tower on top, propeller at the back.
+        d.rounded_rectangle((cx - g, cy - g * 0.3, cx + g * 0.75, cy + g * 0.6), radius=g * 0.45, fill=WHITE)
+        d.rounded_rectangle((cx - g * 0.35, cy - g * 0.75, cx + g * 0.2, cy - g * 0.1), radius=g * 0.12, fill=WHITE)
+        d.rounded_rectangle((cx + g * 0.85, cy - g * 0.35, cx + g * 1.05, cy + g * 0.65), radius=g * 0.08, fill=WHITE)
+        d.ellipse((cx - g * 0.7, cy - g * 0.08, cx - g * 0.3, cy + g * 0.32), fill=bg)
+    elif kind == "chassis":
+        # A frame with cross braces.
+        d.rounded_rectangle((cx - g, cy - g * 0.65, cx + g, cy + g * 0.65), radius=g * 0.18, outline=WHITE, width=lw)
+        d.line((cx - g, cy, cx + g, cy), fill=WHITE, width=lw)
+        d.line((cx, cy - g * 0.65, cx, cy + g * 0.65), fill=WHITE, width=lw)
+    elif kind == "base":
+        # A house: the player's home base.
+        d.polygon([(cx, cy - g), (cx + g, cy - g * 0.05), (cx - g, cy - g * 0.05)], fill=WHITE)
+        d.rectangle((cx - g * 0.72, cy - g * 0.1, cx + g * 0.72, cy + g * 0.85), fill=WHITE)
+        d.rectangle((cx - g * 0.2, cy + g * 0.3, cx + g * 0.2, cy + g * 0.85), fill=bg)
+    elif kind == "beacon":
+        # A buoy: float, antenna with a light, a wave below.
+        d.line((cx, cy - g * 0.85, cx, cy - g * 0.1), fill=WHITE, width=lw)
+        d.ellipse((cx - g * 0.22, cy - g * 1.1, cx + g * 0.22, cy - g * 0.66), fill=WHITE)
+        d.polygon([(cx - g * 0.6, cy - g * 0.15), (cx + g * 0.6, cy - g * 0.15),
+                   (cx + g * 0.38, cy + g * 0.5), (cx - g * 0.38, cy + g * 0.5)], fill=WHITE)
+        d.line([(cx - g, cy + g * 0.9), (cx - g * 0.5, cy + g * 0.7), (cx, cy + g * 0.9),
+                (cx + g * 0.5, cy + g * 0.7), (cx + g, cy + g * 0.9)], fill=WHITE, width=lw, joint="curve")
+    elif kind == "signal":
+        # A transmitter: a dot with radio waves on both sides.
+        d.ellipse((cx - g * 0.22, cy - g * 0.22, cx + g * 0.22, cy + g * 0.22), fill=WHITE)
+        for r in (0.6, 1.0):
+            box = (cx - g * r, cy - g * r, cx + g * r, cy + g * r)
+            d.arc(box, -45, 45, fill=WHITE, width=lw)
+            d.arc(box, 135, 225, fill=WHITE, width=lw)
 
 
 def make_pin(color, glyph):
@@ -123,6 +163,40 @@ def make_pin(color, glyph):
         d.polygon([(cx - rr * 0.62, cy + rr * 0.78), (cx + rr * 0.62, cy + rr * 0.78),
                    (cx, h - 1 - (r + 2.5 * SS - rr) * 1.6)], fill=fill)
     draw_glyph(d, glyph, cx, cy, r * 0.56, rgb + (255,))
+    return img.resize((PIN_W, PIN_H), Image.LANCZOS)
+
+
+def draw_badge(d, cx, cy, r, rgb):
+    """Round signal badge: dark outline, a ring in the category colour and a dark inside."""
+    outline = tuple(int(c * 0.45) for c in rgb) + (255,)
+    for rr, fill in ((r, outline), (r - 2 * SS, rgb + (255,)), (r - 7 * SS, BADGE_INSIDE)):
+        d.ellipse((cx - rr, cy - rr, cx + rr, cy + rr), fill=fill)
+
+
+def make_badge(color):
+    """Map badge of a signal category, without a glyph: the game's icon is drawn on top."""
+    s = BADGE * SS
+    img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+    draw_badge(ImageDraw.Draw(img), s / 2, s / 2, s / 2 - SS, hex_rgb(color))
+    return img.resize((BADGE, BADGE), Image.LANCZOS)
+
+
+def make_badge_glyph(glyph):
+    """The category glyph alone, white on transparent: drawn on the badge when the game has no icon."""
+    s = BADGE * SS
+    img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+    draw_glyph(ImageDraw.Draw(img), glyph, s / 2, s / 2, s * BADGE_ICON * 0.5, (0, 0, 0, 0))
+    return img.resize((BADGE, BADGE), Image.LANCZOS)
+
+
+def make_badge_icon(color, glyph):
+    """Legend icon of a signal category: the badge with its glyph, centred in a pin-sized image."""
+    w, h = PIN_W * SS, PIN_H * SS
+    img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    r = w / 2 - SS
+    draw_badge(d, w / 2, h / 2, r, hex_rgb(color))
+    draw_glyph(d, glyph, w / 2, h / 2, r * 0.5, BADGE_INSIDE)
     return img.resize((PIN_W, PIN_H), Image.LANCZOS)
 
 
@@ -180,7 +254,7 @@ def localized_label(lang, key, text, english, render):
 
 def main():
     shutil.rmtree(OUT, ignore_errors=True)
-    for sub in ("icons", "labels", "font"):
+    for sub in ("icons", "signals", "labels", "font"):
         os.makedirs(os.path.join(OUT, sub))
 
     Image.new("RGBA", (4, 4), WHITE).save(os.path.join(OUT, "pixel.png"))
@@ -203,11 +277,18 @@ def main():
 
     categories = []
     for key, title, group, color, glyph, default, _sources in CATEGORIES:
-        make_pin(color, glyph).save(os.path.join(OUT, "icons", f"{key}.png"))
         labels = {lang: localized_label(lang, f"cat_{key}", tr.category(key, title), title, category_text)
                   for lang, tr in translators.items()}
-        categories.append({"key": key, "title": title, "group": group, "default": default,
-                           "icon": f"assets/icons/{key}.png", "labels": labels})
+        entry = {"key": key, "title": title, "group": group, "default": default,
+                 "icon": f"assets/icons/{key}.png", "labels": labels}
+        if group == SIGNAL_GROUP:
+            make_badge_icon(color, glyph).save(os.path.join(OUT, "icons", f"{key}.png"))
+            make_badge(color).save(os.path.join(OUT, "signals", f"{key}.png"))
+            make_badge_glyph(glyph).save(os.path.join(OUT, "signals", f"{key}_glyph.png"))
+            entry.update(badge=f"assets/signals/{key}.png", glyph=f"assets/signals/{key}_glyph.png")
+        else:
+            make_pin(color, glyph).save(os.path.join(OUT, "icons", f"{key}.png"))
+        categories.append(entry)
 
     font_table = make_font(os.path.join(OUT, "font"))
     strings = {lang: tr.ui_table() for lang, tr in translators.items()}
@@ -215,7 +296,7 @@ def main():
         tr.report("assets")
 
     write_lua(os.path.join(OUT, "catalog.lua"),
-              {"pinWidth": PIN_W, "pinHeight": PIN_H, "languages": langs, "groups": groups,
+              {"pinWidth": PIN_W, "pinHeight": PIN_H, "badgeIcon": BADGE_ICON, "languages": langs, "groups": groups,
                "categories": categories, "strings": strings, "font": font_table},
               "Category catalog (tools/build_assets.py).")
     print(f"assets: {len(categories)} categories, {len(groups)} groups, "

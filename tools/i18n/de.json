@@ -8,6 +8,7 @@
     "resources": "Ressourcen",
     "fauna": "Fauna",
     "map": "Karte",
+    "signals": "Signale",
     "multiplayer": "Mehrspieler"
   },
   "categories": {
@@ -25,10 +26,17 @@
     "conduits": "Conduit-Kristalle",
     "leviathans": "Leviathane",
     "biomes": "Biomnamen",
+    "regions": "Regionsnamen",
+    "vehicles": "Fahrzeuge",
+    "chassis": "Chassis",
+    "bases": "Eigene Basen",
+    "beacons": "Bojen",
+    "othersignals": "Weitere Signale",
     "players": "Mitspieler"
   },
   "ui": {
-    "player_stale": "%s (zuletzt gesehen)"
+    "player_stale": "%s (zuletzt gesehen)",
+    "clock_day": "Tag %d"
   },
   "texts": {
     "Above the Heat Tolerance Angel Comb": "Über dem Engelskamm (Hitzetoleranz)",
@@ -70,6 +78,7 @@
     "Cicada Wreck (Therapy Room)": "Cicada-Wrack (Therapieraum)",
     "Close to its host Angel Comb, ESE of Hills Wreck 1": "Nahe seinem Wirts-Engelskamm, OSO von Hügel-Wrack 1",
     "Collection Zone": "Sammelzone",
+    "Coral Gardens": "Korallengärten",
     "Collector Leviathan": "Sammlerleviathan",
     "Collector Trove": "Sammlerhort",
     "Colonist Bunker (Anita's Garden)": "Kolonistenbunker (Anitas Garten)",
@@ -168,6 +177,7 @@
     "jubilee soon": "bald ist jubilee",
     "Just outside the Therapy Room wreck": "Direkt vor dem Therapieraum-Wrack",
     "Karakorum Metal Farms": "Karakorum-Metallfarmen",
+    "Karakorum Ruins": "Karakorum-Ruinen",
     "Karakorum Power Plant": "Karakorum-Kraftwerk",
     "Lead Zone": "Leadzone",
     "Leviathan Harp": "Leviathan-Harfe",
@@ -260,6 +270,7 @@
     "Tadpole Depth Module Mk. 2": "Kaulquappen-Tiefenmodul Mk. 2",
     "Tadpole Pens": "Kaulquappen-Gehege",
     "Tailings Village": "Abraumdorf",
+    "Tar Delta": "Teerdelta",
     "Tar Flats": "Teerebenen",
     "Tar Flats Wreck 1": "Teerebenen-Wrack 1",
     "Tar Trenches": "Teergräben",

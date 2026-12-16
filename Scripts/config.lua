@@ -19,6 +19,7 @@ return {
         CenterOnPlayer = { Key = "C" },
         ZoomInAlt      = { Key = "OEM_PLUS" },   -- "+" next to Enter; the mouse wheel zooms the world map too
         ZoomOutAlt     = { Key = "OEM_MINUS" },  -- "-"
+        Probe          = { Key = "", Modifiers = { "CONTROL" } },    -- developer tool, off; Key = "F9" writes ProteusMap-probe.txt next to the game's saves (freezes the game for a few seconds)
     },
 
     ZoomFactor = 1.25,              -- per key press, both maps
@@ -35,6 +36,10 @@ return {
         Opacity = 0.95,
         ShowMarkers = true,
         ShowBiomeNames = false,
+        ShowRegionNames = false,
+        ShowLocation = true,        -- current region and biome below the minimap
+        ShowClock = true,           -- the game's day and time below that
+        ClockFormat = "24h",        -- 24h (01:18) or 12h (1:18 AM)
     },
 
     LargeMap = {
@@ -62,6 +67,20 @@ return {
         Size = 16,
         LargeMapSize = 20,
         Color = { R = 0.25, G = 0.95, B = 0.45, A = 1.0 },
+    },
+
+    -- The game's own signals: your vehicles, chassis, bases and beacons with the names you gave
+    -- them, drawn with the game's signal icons in the colour you picked. Signals you hid in the
+    -- game stay hidden. The legend's "Signals" rows switch each kind on or off.
+    Signals = {
+        Enabled = true,
+        ShowOnMinimap = true,
+        ShowNames = true,           -- names next to the icons on the large map
+        MinimapNames = false,       -- names on the minimap as well
+        GameIcons = true,           -- false draws the mod's own icons instead of the game's
+        ShowStorySignals = false,   -- lifepod and story signals too (the wiki markers show them already)
+        Size = 22,                  -- large map icon size
+        MinimapSize = 16,
     },
 
     -- Other players in multiplayer. Positions only update while the game sends them to you

@@ -7,7 +7,8 @@ and is licensed under [CC BY-NC-SA 3.0](https://creativecommons.org/licenses/by-
 |---|---|
 | `map.jpg`, `map.lua` | Tiles of the [Proteus Map](https://wiki.subnautica.com/sn2/Proteus_Map), stitched and cropped |
 | `pois.lua`, `tooltips/` | Markers from the wiki's `Map:` data pages (Proteus, Bloom, Blackboxes, CrewGlyphs, Scanner Station, Recipe Data Cards, Conduit Crystal) |
-| `biomes.lua`, `biomes/` | Biome outlines from `Map:Biomes`, reduced to one label position each |
+| `biomes.lua`, `biomes/` | Biome outlines from `Map:Biomes`, with a label position each |
+| `regions.lua`, `regions/` | Regions and their biomes from `Template:Navbox_Biomes`, with a label position each |
 
 Attribution: Subnautica 2 Wiki contributors. Changes: converted to Lua tables and rendered as images
 by `tools/build_data.py`.

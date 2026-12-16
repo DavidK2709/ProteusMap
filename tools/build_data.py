@@ -4,6 +4,7 @@ Sources:
   https://wiki.subnautica.com/sn2/Proteus_Map        map config (bounds, tile set)
   https://wiki.subnautica.com/sn2/images/<tiles>     map tiles at the highest level
   https://wiki.subnautica.com/sn2/Map:<page>?action=raw   marker / biome data
+  https://wiki.subnautica.com/sn2/Template:Navbox_Biomes?action=raw   which biomes form a region
 
 Wiki pages are cached in tools/.cache/pages/; pass --refresh to download them again.
 Tooltips and biome labels are rendered once per language (tools/i18n/*.json).
@@ -115,6 +116,88 @@ def marker_text(category, marker):
     return title, body
 
 
+LINK = re.compile(r"\[\[(?:[^\]|]*\|)?([^\]]*)\]\]")
+
+
+def regions_from_navbox(text):
+    """[(region title, [biome names])] from the biome navbox. Groups whose title is no wiki link
+    ("Other") are not regions and are left out."""
+    regions, current = [], None
+    for line in text.splitlines():
+        title = re.match(r"\s*\|\s*gtitle\d+\s*=\s*(.*)", line)
+        if title:
+            link = LINK.fullmatch(title.group(1).strip())
+            current = (link.group(1).strip(), []) if link else None
+            if current:
+                regions.append(current)
+            continue
+        item = re.match(r"\s*\*\s*(\[\[.*?\]\])", line)
+        if item and current:
+            current[1].append(LINK.fullmatch(item.group(1)).group(1).strip())
+    return regions
+
+
+def slug(name):
+    return re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
+
+
+def point_in_polygon(points, x, y):
+    """Ray casting: whether (x, y) lies inside the polygon."""
+    hit = False
+    for (x1, y1), (x2, y2) in zip(points, points[1:] + points[:1]):
+        if (y1 > y) != (y2 > y) and x < x1 + (y - y1) * (x2 - x1) / (y2 - y1):
+            hit = not hit
+    return hit
+
+
+# Scale of the world map at zoom 1 (about 1920 Slate units wide). Labels keep their screen size,
+# so labels that do not overlap here do not overlap at any closer zoom either.
+LABEL_SCALE = 0.2
+LABEL_GAP = 6     # screen units between labels
+
+
+def label_rect(x, y, w, h):
+    """Screen-size label centred on map pixel (x, y), as a map-pixel rectangle at LABEL_SCALE."""
+    hw, hh = (w / 2 + LABEL_GAP) / LABEL_SCALE, (h / 2 + LABEL_GAP) / LABEL_SCALE
+    return x - hw, y - hh, x + hw, y + hh
+
+
+def overlaps(a, b):
+    return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+
+
+def free_spot(anchor, size, polygons, taken, reach=1200, step=40):
+    """The spot nearest to anchor inside one of the polygons where a label of this screen size
+    covers none of the taken rectangles. Falls back to the anchor."""
+    offsets = sorted(((dx, dy) for dx in range(-reach, reach + 1, step) for dy in range(-reach, reach + 1, step)),
+                     key=lambda d: d[0] ** 2 + d[1] ** 2)
+    for dx, dy in offsets:
+        x, y = anchor[0] + dx, anchor[1] + dy
+        rect = label_rect(x, y, *size)
+        if any(point_in_polygon(p, x, y) for p in polygons) and not any(overlaps(rect, t) for t in taken):
+            return x, y
+    return anchor
+
+
+def label_size(labels):
+    """Largest width and height over the languages of a localized label."""
+    return max(e["w"] for e in labels.values()), max(e["h"] for e in labels.values())
+
+
+def area_centroid(points):
+    """(area, x, y) of a simple polygon (shoelace formula)."""
+    area = cx = cy = 0.0
+    for (x1, y1), (x2, y2) in zip(points, points[1:] + points[:1]):
+        cross = x1 * y2 - x2 * y1
+        area += cross
+        cx += (x1 + x2) * cross
+        cy += (y1 + y2) * cross
+    area /= 2
+    if not area:
+        return 0.0, sum(p[0] for p in points) / len(points), sum(p[1] for p in points) / len(points)
+    return abs(area), cx / (6 * area), cy / (6 * area)
+
+
 def pole_of_inaccessibility(points, step=8):
     """Interior point farthest from the polygon edge (grid search) - a better label anchor than the centroid."""
     xs, ys = [p[0] for p in points], [p[1] for p in points]
@@ -167,7 +250,7 @@ def main():
                 (pos[1] - tf["originY"]) / tf["unitsPerPixel"])
 
     # Only generated content is replaced; data/LICENSE.md is maintained by hand.
-    for sub in ("tooltips", "biomes"):
+    for sub in ("tooltips", "biomes", "regions"):
         shutil.rmtree(os.path.join(OUT, sub), ignore_errors=True)
         os.makedirs(os.path.join(OUT, sub))
 
@@ -225,7 +308,14 @@ def main():
             points.append({"id": pid, "category": category, "x": x, "y": y, "title": title,
                            "tooltips": localized("tooltips", pid, render)})
 
-    biomes = []
+    navbox = fetch_page("Template_Navbox_Biomes.txt", f"{WIKI}/Template:Navbox_Biomes?action=raw")
+    region_of = {biome: title for title, members in regions_from_navbox(navbox) for biome in members}
+
+    def names(text):
+        """The text per language, for runtime text (location line below the minimap)."""
+        return {lang: tr.text(text) for lang, tr in translators.items()}
+
+    biomes, outlines = [], {}
     for i, poly in enumerate(pages["Biomes"].get("Polygons", []), 1):
         name = poly.get("Label") or poly.get("Name")
         pts = [to_px(p) for p in poly.get("Positions", [])]
@@ -237,19 +327,52 @@ def main():
             text = tr.text(name)
             return text, render_text(text, 13, "SemiBold", color=(235, 245, 250, 235))
 
-        biomes.append({"name": name, "x": x, "y": y, "labels": localized("biomes", f"biome_{i:02d}", render)})
+        region = region_of.get(name)
+        if not region:
+            print(f"  biome {name!r} belongs to no region in Template:Navbox_Biomes")
+        outlines.setdefault(region, []).append(pts)
+        biomes.append({"name": name, "x": x, "y": y, "labels": localized("biomes", f"biome_{i:02d}", render),
+                       "names": names(name), "region": slug(region) if region else None,
+                       "outline": [round(v, 1) for p in pts for v in p]})
+
+    # A region label sits near the area-weighted centre of its biomes, moved to the nearest spot
+    # inside the region where it covers no biome label (or another region label).
+    taken = [label_rect(b["x"], b["y"], *label_size(b["labels"])) for b in biomes]
+    regions = []
+    for title, _members in regions_from_navbox(navbox):
+        polygons = outlines.get(title, [])
+        parts = [area_centroid(pts) for pts in polygons]
+        total = sum(a for a, _, _ in parts)
+        if not total:
+            continue
+        centre = (sum(a * cx for a, cx, _ in parts) / total, sum(a * cy for a, _, cy in parts) / total)
+
+        def render(tr, title=title):
+            text = tr.text(title)
+            return text, render_text(text.upper(), 20, "Bold", color=(180, 220, 240, 200))
+
+        key = slug(title)
+        labels = localized("regions", f"region_{key}", render)
+        size = label_size(labels)
+        x, y = free_spot(centre, size, polygons, taken)
+        taken.append(label_rect(x, y, *size))
+        regions.append({"key": key, "name": title, "x": x, "y": y, "labels": labels, "names": names(title)})
 
     for tr in translators.values():
         tr.report("data")
 
     write_lua(os.path.join(OUT, "pois.lua"), points, "Markers from the Subnautica 2 Wiki (CC BY-NC-SA 3.0). x/y are map pixels.")
-    write_lua(os.path.join(OUT, "biomes.lua"), biomes, "Biome names from the Subnautica 2 Wiki (CC BY-NC-SA 3.0). x/y are map pixels.")
+    write_lua(os.path.join(OUT, "biomes.lua"), biomes, "Biomes from the Subnautica 2 Wiki (CC BY-NC-SA 3.0): label position, "
+              "outline (flat x, y list) and region. All in map pixels.")
+    write_lua(os.path.join(OUT, "regions.lua"), regions, "Regions from the Subnautica 2 Wiki (CC BY-NC-SA 3.0): "
+              "biome groups of Template:Navbox_Biomes. x/y are map pixels.")
 
     print(f"map {image.width}x{image.height}, {tf}")
-    print(f"{len(points)} markers, {len(biomes)} biome labels")
+    print(f"{len(points)} markers, {len(biomes)} biome labels, {len(regions)} regions")
     for key, title, *_rest, sources in CATEGORIES:
-        if sources:
-            print(f"  {title:<22} {counts.get(key, len(biomes) if key == 'biomes' else 0):>3}")
+        if sources or key == "regions":
+            count = {"biomes": len(biomes), "regions": len(regions)}.get(key, counts.get(key, 0))
+            print(f"  {title:<22} {count:>3}")
     print("languages:", ", ".join(translators))
 
 

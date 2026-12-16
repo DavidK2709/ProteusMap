@@ -21,6 +21,7 @@ package.path = scriptsDir .. "\\?.lua;" .. package.path
 ---@field Markers table
 ---@field Player table
 ---@field OtherPlayers table
+---@field Signals table
 ---@field Style table
 
 ---@type ProteusConfig
@@ -30,10 +31,12 @@ util.init(scriptsDir, Config.LogLevel)
 
 -- Config files from older versions lack the newer sections.
 Config.OtherPlayers = Config.OtherPlayers or {}
+Config.Signals = Config.Signals or {}
 
 local ue = require("proteus.ue")
 local catalog = require("proteus.catalog")
 local view = require("proteus.view")
+local probe = require("proteus.probe")
 
 if not catalog.load() then
     util.log("Error", "map data missing, mod disabled")
@@ -102,6 +105,7 @@ bind("PanLeft", keys.PanLeft, hotkey(function() view.pan(-1, 0) end))
 bind("PanRight", keys.PanRight, hotkey(function() view.pan(1, 0) end))
 bind("CenterOnPlayer", keys.CenterOnPlayer, hotkey(view.centerOnPlayer))
 bind("Close", { Key = "ESCAPE" }, function() view.setLargeOpen(false) end)
+bind("Probe", keys.Probe, probe.request)
 
 RegisterLoadMapPostHook(guarded("LoadMap", view.reset))
 pcall(RegisterHook, "/Script/Engine.PlayerController:ClientRestart", guarded("ClientRestart", view.detach))
@@ -111,6 +115,7 @@ local clock = 0
 local tick = guarded("tick", function()
     clock = clock + intervalMs / 1000
     ue.batch(view.tick, clock)
+    if probe.due(clock) then ue.batch(probe.run, clock) end
 end)
 
 --- Starts the one update loop, on the game thread where UE4SS offers it (4.0 and later).

@@ -22,6 +22,7 @@ BASE = "en"
 # In-game strings drawn with the bitmap font at runtime.
 UI = {
     "player_stale": "%s (last seen)",
+    "clock_day": "Day %d",
 }
 
 _WORD = re.compile(r"[A-Za-z]{2}")

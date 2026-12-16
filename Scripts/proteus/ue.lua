@@ -1,5 +1,6 @@
 --- Engine boundary: every UObject call of the mod goes through this module and is guarded, so a
---- changed game build degrades to log lines instead of a broken Lua state.
+--- changed game build degrades to log lines instead of a broken Lua state. The one exception is
+--- the developer probe (proteus.probe), which walks reflection data on its own.
 ---
 --- Lifetime rule: no game object (controller, pawns, player states, the game's widgets) is kept
 --- from one tick to the next. UE4SS's IsValid can call a freed object valid once its slot in the
@@ -23,6 +24,16 @@ local util = require("proteus.util")
 ---@field x number|nil World X; nil while the pawn is not replicated to us (out of range).
 ---@field y number|nil World Y.
 ---@field yaw number|nil Heading in degrees.
+
+---@class PingInfo One signal of the game's ping system, read now. Plain data only.
+---@field key string The ping's unique ID as text.
+---@field x number World X (of the tracked actor for vehicles and bases, else of the ping).
+---@field y number World Y.
+---@field name string|nil Name shown by the game (the one the player gave it); details only.
+---@field kind string|nil Name of the ping data asset, e.g. "DA_BeaconPing"; details only.
+---@field path string|nil Object path of that asset, for `pingIcon`; details only.
+---@field color LinearColor|nil The ping's colour as set in the game; details only.
+---@field visible boolean|nil false when the player hid it in the game, nil when unknown; details only.
 
 ---@class proteus.ue
 local M = {}
@@ -122,6 +133,7 @@ local function playerController()
     if cache then cache.controller = controller or false end
     return controller
 end
+M.playerController = playerController
 
 --- The current world (once per `batch`).
 ---@return userdata|nil
@@ -802,6 +814,29 @@ function M.language()
     return nil
 end
 
+--- The game clock from the game's own library (UWETimeOfDayStatics): day number and time of day,
+--- as the game counts them. A game day lasts `DayLengthMinutes` (24) real minutes.
+---@return integer|nil day nil when the clock cannot be read.
+---@return integer|nil hour 0..23
+---@return integer|nil minute 0..59
+function M.gameClock()
+    local world = M.world()
+    local lib = default("/Script/UWETimeOfDay.Default__UWETimeOfDayStatics")
+    if not world or not M.valid(lib) then return nil end
+    local day = try("GetDayNumber", function() return lib:GetDayNumber(world) end)
+    if type(day) ~= "number" then return nil end
+    local hour, minute = nil, nil
+    local time = try("GetTimeOfDay", function() return lib:GetTimeOfDay(world) end)
+    if time ~= nil then pcall(function() hour, minute = time.Hour, time.Minute end) end
+    if type(hour) ~= "number" or type(minute) ~= "number" then
+        local fraction = try("GetTimeOfDayFraction", function() return lib:GetTimeOfDayFraction(world) end)
+        if type(fraction) ~= "number" then return nil end
+        local minutes = math.floor((fraction % 1) * 1440)
+        hour, minute = minutes // 60, minutes % 60
+    end
+    return math.floor(day), math.floor(hour), math.floor(minute)
+end
+
 --- Position and heading of an actor, read now.
 ---@param actor userdata
 ---@return number|nil x, number|nil y, number|nil yaw
@@ -852,11 +887,146 @@ function M.otherPlayers(withNames)
     return result
 end
 
+local PING_STATICS = "/Script/UWEPingSystem.Default__UWEPingSystemStatics"
+---@type { statics: boolean, component: boolean } Ways to ask the game whether a ping is hidden; one that fails is not tried again.
+local visibilityCalls = { statics = true, component = true }
+
+--- The ping system of the game state (UWEPingSystemComponent), read now.
+---@param world userdata
+---@return userdata|nil
+local function pingSystem(world)
+    local gameState = get(world, "GameState")
+    local component = gameState and get(gameState, "PingSystemComponent")
+    if component then return component end
+    local lib = default(PING_STATICS)
+    if not M.valid(lib) then return nil end
+    local found = try("GetPingSystemComponent", function() return lib:GetPingSystemComponent(world) end)
+    return M.valid(found) and found or nil
+end
+
+---@param value any FText, FString or FName.
+---@return string|nil text nil when empty or unreadable.
+local function nonEmpty(value)
+    local text = M.str(value)
+    if text and text ~= "" then return text end
+    return nil
+end
+
+--- Object path without the class prefix of GetFullName ("Class /Game/X.Y" -> "/Game/X.Y").
+---@param object userdata
+---@return string|nil
+local function objectPath(object)
+    local full = try("GetFullName", function() return object:GetFullName() end)
+    if type(full) ~= "string" then return nil end
+    return full:match("^%S+%s+(.+)$") or full
+end
+
+--- Whether the game shows a ping to the player: signals can be hidden in the game's signal list.
+---@param world userdata
+---@param component userdata The ping system.
+---@param guid table The ping's unique ID as `{ A, B, C, D }`.
+---@param playerState userdata|nil The local player's state.
+---@return boolean|nil visible nil when the game cannot be asked.
+local function pingVisible(world, component, guid, playerState)
+    if not playerState then return nil end
+    if visibilityCalls.statics then
+        local lib = default(PING_STATICS)
+        local ok, result = pcall(function() return lib:IsPingVisibleToPlayer(world, guid, playerState) end)
+        if ok and type(result) == "boolean" then return result end
+        visibilityCalls.statics = false
+        util.log("Verbose", "IsPingVisibleToPlayer unavailable: %s", tostring(result))
+    end
+    if visibilityCalls.component then
+        local ok, result = pcall(function() return component:IsPingHiddenForPlayer(guid, playerState) end)
+        if ok and type(result) == "boolean" then return not result end
+        visibilityCalls.component = false
+        util.log("Verbose", "IsPingHiddenForPlayer unavailable: %s", tostring(result))
+    end
+    return nil
+end
+
+--- Reads one FUWEPing.
+---@param ping userdata The struct, an element of ActivePings.
+---@param details boolean
+---@param world userdata
+---@param component userdata
+---@param playerState userdata|nil
+---@return PingInfo|nil
+local function readPing(ping, details, world, component, playerState)
+    local id = ping.UniqueID
+    local guid = { A = id.A, B = id.B, C = id.C, D = id.D }
+    local entry = { key = string.format("%s-%s-%s-%s", guid.A, guid.B, guid.C, guid.D) }
+    local actor = ping.bHasTrackingActor == true and get(ping, "TrackingActor") or nil
+    if actor then entry.x, entry.y = actorPose(actor) end
+    if not entry.x then
+        local location = ping.Location
+        entry.x, entry.y = location.X, location.Y
+    end
+    if type(entry.x) ~= "number" or type(entry.y) ~= "number" then return nil end
+    if not details then return entry end
+
+    pcall(function() entry.name = nonEmpty(ping.DisplayName) or nonEmpty(ping.OriginalName) end)
+    local data = get(ping, "PingData")
+    if data then
+        entry.kind = M.str(try("GetFName", function() return data:GetFName() end))
+        entry.path = objectPath(data)
+    end
+    pcall(function()
+        local c = ping.ThumbnailColor
+        entry.color = { R = c.R, G = c.G, B = c.B, A = c.A }
+    end)
+    entry.visible = pingVisible(world, component, guid, playerState)
+    return entry
+end
+
+--- Every signal of the game's ping system (GameState.PingSystemComponent.ActivePings): the
+--- player's vehicles, bases and beacons, story signals, pings of other players. Tracked actors
+--- (vehicles, bases) give the position, as they move; they are used at once, never kept.
+---@param withDetails boolean|nil false reads only keys and positions.
+---@return PingInfo[]|nil pings nil when the ping system cannot be found.
+function M.pings(withDetails)
+    local world = M.world()
+    local component = world and pingSystem(world)
+    if not component then return nil end
+    local array = nil
+    pcall(function() array = component.ActivePings end)
+    local count = array and try("GetArrayNum", function() return array:GetArrayNum() end)
+    if type(count) ~= "number" then return nil end
+
+    local details = withDetails ~= false
+    local playerState = nil
+    if details then
+        local controller = playerController()
+        playerState = controller and get(controller, "PlayerState") or nil
+    end
+    local result = {}
+    for i = 1, count do
+        local ok, entry = pcall(function() return readPing(array[i], details, world, component, playerState) end)
+        if ok and entry then
+            result[#result + 1] = entry
+        elseif not ok then
+            util.log("Verbose", "ping %d unreadable: %s", i, tostring(entry))
+        end
+    end
+    return result
+end
+
+--- The game's icon for a kind of ping: the Thumbnail texture of its ping data asset. Looked up by
+--- path when an image needs it and handed to the image at once; the image's brush holds it.
+---@param path string Object path of the ping data asset.
+---@return userdata|nil texture
+function M.pingIcon(path)
+    local data = try("StaticFindObject", StaticFindObject, path)
+    if not M.valid(data) then return nil end
+    return get(data, "Thumbnail")
+end
+
 --- Drops every texture reference together with the keeper. Called when our widgets are gone
 --- (HUD rebuilt, level change) or before a new widget tree is built.
 function M.forgetWorldObjects()
     textures = {}
     keeper, keeperOuter = nil, nil
+    visibilityCalls = { statics = true, component = true }
 end
 
 return M

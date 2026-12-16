@@ -183,6 +183,14 @@ class TArray(Obj):
         for i, elem in enumerate(self.elems, 1):
             fn(i, elem)
 
+    def GetArrayNum(self, *_):
+        return len(self.elems)
+
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            return self.elems[key - 1].value   # UE4SS arrays start at 1
+        return super().__getitem__(key)
+
 
 own_state = Obj("PlayerState", PawnPrivate=pawn)
 own_state.GetPlayerName = lambda *_: "Me"
@@ -262,7 +270,20 @@ class SystemLib(Obj):
         return standalone["value"]
 
 
+game_clock = {"day": 72, "hour": 1, "minute": 18, "readable": True}
+
+
+class ClockLib(Obj):
+    """UWETimeOfDayStatics: GetTimeOfDay returns an FHourMinute struct."""
+    def GetDayNumber(self, *_):
+        return game_clock["day"] if game_clock["readable"] else None
+
+    def GetTimeOfDay(self, *_):
+        return T({"Hour": game_clock["hour"], "Minute": game_clock["minute"]}) if game_clock["readable"] else None
+
+
 libs = {
+    "/Script/UWETimeOfDay.Default__UWETimeOfDayStatics": ClockLib("ClockLib"),
     "/Script/Engine.Default__KismetRenderingLibrary": RenderLib("RenderLib"),
     "/Script/UMG.Default__WidgetLayoutLibrary": LayoutLib("LayoutLib"),
     "/Script/Engine.Default__GameplayStatics": Statics("Statics"),
@@ -272,9 +293,13 @@ libs = {
 }
 
 
+find_counts = {}
+
+
 def static_find(*args):
     path = args[-1]
     if path in libs:
+        find_counts[path] = find_counts.get(path, 0) + 1
         return libs[path]
     if path.startswith("/Script/UMG."):
         return Obj("Class", name=path.split(".")[-1])
@@ -334,6 +359,13 @@ uehelpers = T({"GetWorld": lambda: world, "GetPlayerController": get_player_cont
 g._UEH = uehelpers
 lua.execute("package.preload.UEHelpers = function() return _UEH end")
 
+# The shipped config has the developer probe off; the tests bind it to Ctrl+F9.
+lua.execute(f'''
+    local config = dofile([[{os.path.join(SCRIPTS, "config.lua")}]])
+    shipped_probe_key = config.Keys.Probe.Key
+    config.Keys.Probe = {{ Key = "F9", Modifiers = {{ "CONTROL" }} }}
+    package.loaded.config = config
+''')
 lua.execute(f'dofile([[{os.path.join(SCRIPTS, "main.lua")}]])')
 
 
@@ -420,6 +452,89 @@ px, py = screen_pos_of(player)
 check(abs(px + 8 - (mini.slot.pos[0] + 140)) < 1 and abs(py + 8 - (mini.slot.pos[1] + 140)) < 1,
       f"player centred on minimap ({px + 8:.1f},{py + 8:.1f})")
 check(player.angle == 45.0, "player arrow rotated to camera yaw")
+
+# --- location line below the minimap: "Region · Biome" from the wiki outlines
+catalog_data = lua.eval('package.loaded["proteus.catalog"]')
+map_info = catalog_data.map
+
+
+def location_label():
+    """The runtime text label of the location line (a CanvasPanel at z-order 15)."""
+    return next((o for o in canvas.children if o.kind == "CanvasPanel" and o.slot
+                 and ("SetZOrder", (15,)) in o.slot.calls), None)
+
+
+def clock_label():
+    """The runtime text label of the day and time line (z-order 16)."""
+    return next((o for o in canvas.children if o.kind == "CanvasPanel" and o.slot
+                 and ("SetZOrder", (16,)) in o.slot.calls), None)
+
+
+def label_text(label):
+    glyphs = [c for c in label.children if c.visibility == 3 and c.texture]
+    glyphs.sort(key=lambda c: c.slot.pos[0])
+    return "".join(chr(int(os.path.basename(c.texture.path)[:-4])) for c in glyphs).replace("  ", " ")
+
+
+def stand_on(biome_name):
+    """Moves the player onto a biome's label point (inside its outline)."""
+    biome = next(b for b in catalog_data.biomes.values() if b.name == biome_name)
+    x = biome.x * map_info.unitsPerPixel + map_info.originX
+    y = biome.y * map_info.unitsPerPixel + map_info.originY
+    pawn.K2_GetActorLocation = lambda *_: T({"X": x, "Y": y, "Z": 0.0})
+
+
+start_location = pawn.K2_GetActorLocation
+stand_on("Tar Flats")
+tick(20)
+loc = location_label()
+check(loc is not None and loc.visibility == 3, "location line shown below the minimap")
+loc_text = label_text(loc) if loc else ""
+check("Teerdelta" in loc_text and "Teerebenen" in loc_text and "·" in loc_text,
+      f"location line names region and biome in German ({loc_text!r})")
+check(loc is not None and abs(loc.slot.pos[1] - (24 + 280 + 2 + 2)) < 0.5, f"location line sits under the frame {loc.slot.pos if loc else None}")
+clk = clock_label()
+clk_text = label_text(clk) if clk else ""
+check(clk is not None and clk.visibility == 3 and "Tag72" in clk_text and "01:18" in clk_text,
+      f"day and time line shown in German 24 h format ({clk_text!r})")
+check(clk is not None and loc is not None and abs(clk.slot.pos[1] - (loc.slot.pos[1] + loc.slot.size[1] + 2)) < 0.5,
+      f"day and time line sits under the location line ({clk.slot.pos if clk else None})")
+check(any("game clock: day 72, 01:18" in l for l in log_lines), "first game clock reading logged")
+game_clock["minute"] = 19
+tick(20)
+check("01:19" in label_text(clk), "day and time line follows the game clock")
+stand_on("Root Canyon")
+tick(20)
+loc_text = label_text(loc) if loc else ""
+check("Karakorum-Ruinen" in loc_text and "Wurzelschlucht" in loc_text, f"location line follows the player ({loc_text!r})")
+outside = (50 * map_info.unitsPerPixel + map_info.originX, 50 * map_info.unitsPerPixel + map_info.originY)
+pawn.K2_GetActorLocation = lambda *_: T({"X": outside[0], "Y": outside[1], "Z": 0.0})
+tick(20)
+check(loc is not None and loc.visibility == 2, "location line hidden outside every biome")
+check(clk is not None and clk.visibility == 3 and abs(clk.slot.pos[1] - (24 + 280 + 2 + 2)) < 0.5,
+      f"without a location line the day and time line moves up ({clk.slot.pos if clk else None})")
+lua.execute('require("config").Minimap.ClockFormat = "12h"')
+game_clock.update(hour=13, minute=5)
+tick(20)
+check("1:05PM" in label_text(clk), f"12 h format ({label_text(clk)!r})")
+game_clock.update(hour=0)
+tick(20)
+check("12:05AM" in label_text(clk), f"12 h format at midnight ({label_text(clk)!r})")
+lua.execute('require("config").Minimap.ClockFormat = "24h"')
+game_clock["readable"] = False
+tick(60)
+check(clk.visibility == 2 and sum("game clock not readable" in l for l in log_lines) == 1,
+      "unreadable game clock hides the line and is logged once")
+game_clock["readable"] = True
+tick(20)
+check(clk.visibility == 2, "the clock is not polled again right away")
+tick(320)
+check(clk.visibility == 3 and "00:05" in label_text(clk), "the clock comes back after the retry delay")
+pawn.K2_GetActorLocation = start_location
+tick(20)
+region_labels = widgets_with_texture("data/regions/")
+check(len(region_labels) == 3 and all(r.visibility == 2 for r in region_labels),
+      f"three region labels, hidden on the minimap by default ({len(region_labels)})")
 respawned = Obj("Pawn")
 respawned.K2_GetActorLocation = lambda *_: T({"X": -333186.0, "Y": 433401.0, "Z": 0.0})
 before_shift = content_translation = layers.children[0].children[2].children[1].translation
@@ -444,13 +559,26 @@ pixels = [o for o in canvas.children if o.texture and o.texture.path.endswith("p
 print("    pixel widgets:", [(round(o.slot.pos[0]), round(o.slot.pos[1]), round(o.slot.size[0]), round(o.slot.size[1]), o.visibility) for o in pixels])
 legend_panel = [o for o in pixels if o.visibility == 3 and 100 < o.slot.size[0] < 400 and o.slot.size[1] > 300]
 check(len(legend_panel) == 1, "legend panel visible")
+check(all(r.visibility == 3 for r in region_labels), "region labels shown on the world map")
+check(location_label().visibility == 2 and clock_label().visibility == 2, "info lines hidden on the world map")
 
-life = [m for m in widgets_with_texture("assets/icons/lifepod.png") if m.slot and m.slot.size[0] == 22]
-mx, my = screen_pos_of(life[0])
+legend_right = legend_panel[0].slot.pos[0] + legend_panel[0].slot.size[0] if legend_panel else 0
+vx, vy = mini.slot.pos
+vw, vh = mini.slot.size
+
+
+def hoverable(marker):
+    """A shown pin on the open map, away from the legend (no tooltips there) and the map edge."""
+    x, y = screen_pos_of(marker)
+    return marker.visibility == 3 and x > legend_right + 30 and vx + 30 < x < vx + vw - 30 and vy + 30 < y < vy + vh - 30
+
+
+pins = [m for m in widgets_with_texture("assets/icons/") if m.slot and m.slot.size[0] == 22 and hoverable(m)]
+mx, my = screen_pos_of(pins[0]) if pins else (0, 0)
 mouse["x"], mouse["y"] = mx + 11, my + 29 * 0.38
 tick(2)
 tip = [o for o in canvas.children if o.texture and "tooltips" in o.texture.path]
-check(len(tip) == 1 and tip[0].visibility == 3, f"tooltip shown when hovering the lifepod {len(life)} {mx},{my} {[(t.visibility, t.texture and t.texture.path) for t in tip]}")
+check(len(tip) == 1 and tip[0].visibility == 3, f"tooltip shown when hovering a pin {len(pins)} {mx},{my} {[(t.visibility, t.texture and t.texture.path) for t in tip]}")
 check(len(tip) == 1 and "tooltips/de/" in tip[0].texture.path.replace("\\", "/"), "game language de picks German tooltips")
 kept = [o for o in Obj._all if id(o) in keeper_images()]
 check(any(o.texture and "tooltips" in o.texture.path for o in kept),
@@ -487,6 +615,14 @@ wreck_box.click(); wreck_box.click()
 tick(1)
 check(open(os.path.join(state_dir, "Subnautica2", "Saved", "ProteusMap.cfg")).read() == toggles_before,
       "two clicks between ticks cancel out")
+region_row = next(o for o in canvas.children if o.texture and o.texture.path.endswith("cat_regions.png"))
+region_box = checkbox_at(region_row.slot.pos[0] + 5, region_row.slot.pos[1] + 5)
+region_box.click()
+tick(1)
+check(all(r.visibility == 2 for r in region_labels), "the Region Names row hides the region labels")
+region_box.click()
+tick(1)
+check(all(r.visibility == 3 for r in region_labels), "and shows them again")
 
 viewport = mini
 content = viewport.children[1]   # water, content
@@ -667,6 +803,316 @@ check(len(layers2.children) == 1 and old_canvas.valid_flag is False,
 attached_to = layers2.children[0] if layers2.children else None
 tick(40)
 check(len(layers2.children) == 1 and layers2.children[0] is attached_to, "no re-attach loop while both screens exist")
+
+
+# --- developer probe (Ctrl+F9): a small reflection world with a clock, a named signal and a save slot
+class FN(Obj):
+    """FName / FText / FString: only ToString."""
+    def __init__(self, text):
+        super().__init__("FName")
+        self.text = text
+
+    def ToString(self, *_):
+        return self.text
+
+
+class Named(Obj):
+    def __init__(self, kind, name, **props):
+        super().__init__(kind, **props)
+        self.fname = FN(name)
+
+    def GetFName(self, *_):
+        return self.fname
+
+
+class Prop(Named):
+    """FProperty: GetClass() is the field class whose name is the property type."""
+    def __init__(self, name, kind, struct=None, inner=None):
+        super().__init__("Property", name)
+        self.field_class = Named("FieldClass", kind)
+        self.struct, self.inner = struct, inner
+
+    def GetClass(self, *_):
+        return self.field_class
+
+    def GetStruct(self, *_):
+        return self.struct
+
+    def GetInner(self, *_):
+        return self.inner
+
+
+class Klass(Named):
+    """UClass or UScriptStruct; ForEachProperty lists only its own fields, like UE4SS."""
+    def __init__(self, path, parent=None, fields=(), functions=()):
+        super().__init__("Class", path.rsplit(".", 1)[-1], fullname="Class " + path)
+        self.parent, self.fields = parent, list(fields)
+        self.functions = [Named("Function", f) for f in functions]
+
+    def GetSuperStruct(self, *_):
+        return self.parent
+
+    def ForEachProperty(self, *args):
+        for prop in self.fields:
+            if args[-1](prop):
+                break
+
+    def ForEachFunction(self, *args):
+        for fn in self.functions:
+            if args[-1](fn):
+                break
+
+
+class Instance(Obj):
+    def __init__(self, klass, path, **props):
+        super().__init__(klass.fname.text, fullname=klass.fname.text + " " + path, **props)
+        self.klass = klass
+
+    def GetClass(self, *_):
+        return self.klass
+
+
+class TMap(Obj):
+    """UE4SS TMap: # gives the size, ForEach hands key and value wrappers with :get()."""
+    def __init__(self, pairs):
+        super().__init__("TMap")
+        self.pairs = [(Elem(k), Elem(v)) for k, v in pairs]
+
+    def __len__(self):
+        return len(self.pairs)
+
+    def ForEach(self, *args):
+        for key, value in self.pairs:
+            if args[-1](key, value):
+                break
+
+
+actor_class = Klass("/Script/Engine.Actor")
+world_subsystem = Klass("/Script/Engine.WorldSubsystem")
+clock_class = Klass("/Script/Subnautica2.UWETimeOfDaySubsystem", world_subsystem,
+                    [Prop("TimeOfDay", "FloatProperty"), Prop("DayCount", "IntProperty"),
+                     Prop("OnDawn", "MulticastInlineDelegateProperty")], ["GetTimeOfDay"])
+clock_sub = Instance(clock_class, "/Game/Maps/L_Main.L_Main:UWETimeOfDaySubsystem_0", TimeOfDay=0.25, DayCount=3)
+color_struct = Klass("/Script/CoreUObject.LinearColor", None, [Prop(c, "FloatProperty") for c in "RGBA"])
+signal_class = Klass("/Game/Signals/BP_Signal.BP_Signal_C", actor_class,
+                     [Prop("Label", "TextProperty"), Prop("Color", "StructProperty", struct=color_struct),
+                      Prop("Tags", "ArrayProperty", inner=Prop("Tags", "NameProperty")),
+                      Prop("Owner", "WeakObjectProperty"), Prop("Pings", "MapProperty")])
+signal = Instance(signal_class, "/Game/Maps/L_Main.L_Main:PersistentLevel.BP_Signal_C_1", Label=FN("Bake7"),
+                  Color=Obj("LinearColor", R=0.5, G=1.0, B=0.0, A=1.0), Tags=TArray([FN("Beacon"), FN("Player")]),
+                  Pings=TMap([(FN("Bake7"), 3)]))
+signal.K2_GetActorLocation = lambda *_: T({"X": -337000.0, "Y": 433500.0, "Z": -500.0})
+signal_component = Instance(Klass("/Script/Subnautica2.UWESignalComponent", Klass("/Script/Engine.ActorComponent"),
+                                  [Prop("SignalRange", "FloatProperty")]),
+                            "/Game/Maps/L_Main.L_Main:PersistentLevel.BP_Signal_C_1.Signal", SignalRange=500.0)
+mesh_component = Instance(Klass("/Script/Engine.StaticMeshComponent"),
+                          "/Game/Maps/L_Main.L_Main:PersistentLevel.BP_Signal_C_1.Mesh")
+signal.K2_GetComponentsByClass = lambda *_: T([signal_component, mesh_component])
+libs["/Script/Engine.ActorComponent"] = Obj("Class", name="ActorComponent")
+instance_class = Klass("/Script/Subnautica2.UWEGameInstance", Klass("/Script/Engine.GameInstance"),
+                       [Prop("CurrentSlotName", "StrProperty"), Prop("Clock", "ObjectProperty")])
+game_instance = Instance(instance_class, "/Engine/Transient.UWEGameInstance_0",
+                         CurrentSlotName=FN("savegame_1"), Clock=clock_sub)
+world.props["OwningGameInstance"] = game_instance
+marker_class = Klass("/Game/UI/WBP_PingMarker.WBP_PingMarker_C", Klass("/Script/UMG.UserWidget"),
+                     [Prop("Target", "ObjectProperty")])
+marker = Instance(marker_class, "/Engine/Transient.WBP_PingMarker_C_3", Target=signal)
+marker.GetOuter = lambda *_: None
+marker_tree = Instance(Klass("/Script/UMG.WidgetTree"), "/Engine/Transient.WBP_PingMarker_C_3.WidgetTree")
+marker_tree.GetOuter = lambda *_: marker
+marker_label = Instance(Klass("/Script/UMG.TextBlock"), "/Engine/Transient.WBP_PingMarker_C_3.WidgetTree.Label")
+marker_label.GetOuter = lambda *_: marker_tree
+marker_label.GetText = lambda *_: FN("Bake7 (5 m)")
+screens.update({
+    "Class": [actor_class, world_subsystem, clock_class, signal_class, instance_class, marker_class,
+              Klass("/Game/Signals/BP_Signal.SKEL_BP_Signal_C", actor_class)],
+    "Actor": [signal], "Subsystem": [clock_sub], "TextBlock": [marker_label],
+    "UWETimeOfDaySubsystem": [clock_sub], "BP_Signal_C": [signal], "WBP_PingMarker_C": [marker],
+})
+
+check(lua.eval("shipped_probe_key") == "", "the developer probe has no key in the shipped config")
+lua.execute('require("proteus.probe").needles = { "bake7", "savegame_" }')
+press("F9", "CONTROL"); tick(1)
+saved = os.path.join(state_dir, "Subnautica2", "Saved")
+report_path = os.path.join(saved, "ProteusMap-probe.txt")
+report = open(report_path, encoding="utf-8").read() if os.path.exists(report_path) else ""
+check("TimeOfDay: FloatProperty = 0.2500" in report and "DayCount: IntProperty = 3" in report,
+      "probe lists the fields of a game subsystem")
+check("functions: GetTimeOfDay" in report and "parents: WorldSubsystem" in report,
+      "probe lists functions and parents of a keyword class")
+check("Color: StructProperty = LinearColor{R=0.5000, G=1.0000, B=0.0000, A=1.0000}" in report,
+      "probe reads struct fields")
+check('Tags: ArrayProperty = [2 x NameProperty] "Beacon"; "Player"' in report
+      and "Owner: WeakObjectProperty = (WeakObjectProperty)" in report,
+      "probe reads array elements and leaves weak pointers unread")
+check('Pings: MapProperty = {map of 1} "Bake7" => 3' in report, "probe reads map entries")
+check("SignalRange: FloatProperty = 500.0000" in report and "- StaticMeshComponent" in report,
+      "probe lists an actor's game components with fields and engine components by name")
+check('BP_Signal_C_1  Label = "Bake7"' in report and 'UWEGameInstance_0  CurrentSlotName = "savegame_1"' in report,
+      "probe finds the test name and the save slot in text values")
+check("WBP_PingMarker_C" in report.split("## Text widgets")[-1] and "Target: ObjectProperty = -> /Game/Maps" in report,
+      "probe follows a HUD label to the widget that owns it")
+classes_path = os.path.join(saved, "ProteusMap-probe-classes.txt")
+classes_list = open(classes_path, encoding="utf-8").read() if os.path.exists(classes_path) else ""
+check("/Script/Subnautica2.UWETimeOfDaySubsystem  <  WorldSubsystem" in classes_list
+      and "SKEL_" not in classes_list and "/Script/Engine.Actor" not in classes_list,
+      "probe writes the game classes with their parents, without engine or compiler classes")
+clock_sub.props["TimeOfDay"] = 0.2513
+tick(320)
+report = open(report_path, encoding="utf-8").read() if os.path.exists(report_path) else ""
+changes = report.split("## Numbers that changed")[-1] if "## Numbers that changed" in report else ""
+check("UWETimeOfDaySubsystem_0 TimeOfDay: 0.2500 -> 0.2513" in changes and "DayCount" not in changes,
+      "probe pass 2 lists exactly the numbers that changed")
+check(any("probe: finished" in l for l in log_lines), "probe logs when it is done")
+
+# --- the game's signals (ping system): beacons, bases, vehicles; story signals and hidden ones left out
+check(any("ping system was not found" in l and "[Info]" in l for l in log_lines),
+      "a game without a ping system is logged at Info level")
+canvas = layers2.children[0]
+content2 = canvas.children[2].children[1]   # viewport > water, content
+hidden_pings = set()
+
+
+class PingLib(Obj):
+    """UWEPingSystemStatics: the game answers whether the player hid a signal."""
+    def IsPingVisibleToPlayer(self, *args):
+        return args[-2]["A"] not in hidden_pings
+
+
+libs["/Script/UWEPingSystem.Default__UWEPingSystemStatics"] = PingLib("PingLib")
+
+
+def ping_data(name, thumbnail=True):
+    path = f"/Game/Data/Pings/{name}.{name}"
+    data = Named("UWEPingData", name, fullname="UWEPingData " + path,
+                 Thumbnail=Texture(f"game/{name}_Thumbnail") if thumbnail else None)
+    libs[path] = data
+    return data
+
+
+def make_ping(n, name, data, x, y, color=(1.0, 1.0, 1.0, 1.0), tracking=None):
+    return Obj("UWEPing", UniqueID=Obj("Guid", A=n, B=11, C=22, D=33), Location=Obj("Vector", X=x, Y=y, Z=0.0),
+               DisplayName=FN(name), OriginalName=FN(name), PingData=data,
+               ThumbnailColor=Obj("LinearColor", R=color[0], G=color[1], B=color[2], A=color[3]),
+               bHasTrackingActor=tracking is not None, TrackingActor=tracking)
+
+
+tadpole = Obj("BP_Tadpole_C")
+tadpole_at = {"x": -339186.0, "y": 435401.0}
+tadpole.K2_GetActorLocation = lambda *_: T({"X": tadpole_at["x"], "Y": tadpole_at["y"], "Z": 0.0})
+tadpole.K2_GetActorRotation = lambda *_: T({"Pitch": 0, "Yaw": 0.0, "Roll": 0})
+beacon_data = ping_data("DA_BeaconPing")
+pings = [
+    make_ping(1, "Boje007", beacon_data, -332186.0, 433401.0, color=(1.0, 0.3, 0.3, 1.0)),   # 125 px east
+    make_ping(2, "Bake7", ping_data("DA_BasePing", thumbnail=False), -337186.0, 428401.0),   # 125 px north
+    make_ping(3, "Boot7", ping_data("DA_VehiclePing"), 0.0, 0.0, tracking=tadpole),         # at the Tadpole
+    make_ping(4, "Rettungskapsel", ping_data("DA_LifepodPing"), -335186.0, 433401.0),
+    make_ping(5, "Willkommenszentrum", ping_data("DA_SignalPing_AlterraStructure_NoCompass"), -336186.0, 433401.0),
+    make_ping(6, "Versteckt", beacon_data, -334186.0, 431401.0),
+    make_ping(7, "Kaulquappe-Transportchassis", ping_data("DA_HaulChassisPing"), -338186.0, 431401.0,
+              color=(0.0, 0.0, 0.0, 0.0)),
+]
+hidden_pings.add(6)
+ping_array = TArray(pings)
+# An attribute, not a prop: Obj keeps the method it made up when the mod looked for this field before.
+game_state.PingSystemComponent = Obj("UWEPingSystemComponent", ActivePings=ping_array)
+tick(20)
+
+
+def signal_icons(fragment):
+    """Signal icon images in the map content whose texture path contains `fragment`."""
+    return [o for o in content2.children if o.texture and fragment in o.texture.path.replace("\\", "/")]
+
+
+def shown(widgets):
+    return [o for o in widgets if o.visibility == 3]
+
+
+own = next(o for o in content2.children if o.texture and o.texture.path.endswith("player.png"))
+mini_scale = 280 / 7825 * 5.0
+beacon_icons = signal_icons("game/DA_BeaconPing_Thumbnail")
+check(len(beacon_icons) == 1 and beacon_icons[0].visibility == 3,
+      f"a beacon is drawn with the game's own icon, the one hidden in the game is not ({len(beacon_icons)})")
+if beacon_icons:
+    b = beacon_icons[0]
+    dx, dy = b.translation[0] - own.translation[0], b.translation[1] - own.translation[1]
+    check(abs(dx - 125 * mini_scale) < 0.5 and abs(dy) < 0.5, f"beacon placed on the minimap ({dx:.2f},{dy:.2f})")
+    tint = last_call(b, "SetColorAndOpacity")
+    check(tint is not None and abs(tint[-1]["G"] - 0.3) < 0.01, "beacon icon tinted with the colour set in the game")
+    badge = next((o for o in content2.children if o.translation == b.translation and o is not b
+                  and o.texture and o.texture.path.replace("\\", "/").endswith("assets/signals/beacons.png")), None)
+    check(badge is not None and badge.slot.size == (16, 16) and abs(b.slot.size[0] - 16 * 0.6) < 0.01,
+          "the icon sits on the category's badge (16 units on the minimap)")
+base_icons = shown(signal_icons("assets/signals/bases_glyph.png"))
+check(len(base_icons) == 1 and any("no game icon for DA_BasePing" in l for l in log_lines),
+      "a signal kind without a game icon gets the mod's own (logged)")
+chassis_icons = shown(signal_icons("game/DA_HaulChassisPing_Thumbnail"))
+check(len(chassis_icons) == 1 and last_call(chassis_icons[0], "SetColorAndOpacity")[-1]["R"] == 1,
+      "a chassis signal is drawn, without a colour of its own the icon stays white")
+story = shown(signal_icons("game/DA_LifepodPing")) + shown(signal_icons("game/DA_SignalPing"))
+check(not story, "story signals are left out (the wiki markers show them)")
+vehicle = shown(signal_icons("game/DA_VehiclePing_Thumbnail"))
+check(len(vehicle) == 1 and abs(vehicle[0].translation[0] - own.translation[0] + 50 * mini_scale) < 0.5,
+      "a vehicle is drawn where its tracked actor is, not at the ping's stored location")
+summary = [l for l in log_lines if "signals: 7 in the game" in l]
+check(len(summary) == 1 and "Boje007" in summary[0] and "Boot7" in summary[0] and "Bake7" in summary[0]
+      and "story signals left out: 2, hidden in the game: 1" in summary[0],
+      "the signals are summarized in the log once" + (f": {summary[0].strip()}" if summary else ""))
+lookups = find_counts.get("/Game/Data/Pings/DA_BeaconPing.DA_BeaconPing", 0)
+before_move = vehicle[0].translation if vehicle else None
+tadpole_at["x"] += 4000.0
+tick(10)
+check(vehicle and abs(vehicle[0].translation[0] - before_move[0] - 100 * mini_scale) < 0.5,
+      "the vehicle follows its actor")
+pings.append(make_ping(8, "Sensor-Tag", ping_data("DA_TrackingTagPing"), -336186.0, 432401.0))
+ping_array.elems.append(Elem(pings[-1]))
+tick(40)
+check(len(shown(signal_icons("game/DA_TrackingTagPing"))) == 1 and not any("signals: 8 in the game" in l for l in log_lines),
+      "a signal that comes later is drawn, the changed summary stays out of the Info log")
+ping_array.elems.pop()
+pings.pop()
+tick(40)
+check(find_counts.get("/Game/Data/Pings/DA_BeaconPing.DA_BeaconPing", 0) == lookups,
+      "the game's icon is looked up only when a badge changes kind, not every read")
+
+press("M"); tick(3)
+labels = [o for o in content2.children if o.kind == "CanvasPanel" and o.slot and ("SetZOrder", (7,)) in o.slot.calls]
+names = sorted(label_text(o) for o in labels if o.visibility == 3)
+check(names == ["Bake7", "Boje007", "Boot7", "Kaulquappe-Transportchassis"], f"signal names on the world map {names}")
+check(beacon_icons and beacon_icons[0].slot.size[0] == 22 * 0.6, "signals drawn larger on the world map")
+beacon_row = next(o for o in canvas.children if o.texture and o.texture.path.endswith("cat_beacons.png"))
+beacon_box = checkbox_at(beacon_row.slot.pos[0] + 5, beacon_row.slot.pos[1] + 5)
+beacon_box.click()
+tick(2)
+check(not shown(signal_icons("DA_BeaconPing")) and shown(signal_icons("bases_glyph")),
+      "the Beacons legend row hides beacons and nothing else")
+check("category.beacons=0" in open(os.path.join(state_dir, "Subnautica2", "Saved", "ProteusMap.cfg")).read(),
+      "the signal row choice is saved")
+beacon_box.click()
+tick(2)
+check(len(shown(signal_icons("DA_BeaconPing"))) == 1, "and shows them again")
+press("M"); tick(3)
+check(not any(o.visibility == 3 for o in labels), "no signal names on the minimap by default")
+
+hidden_pings.add(1)
+pings.pop(2)                       # Boot7 is gone
+game_state.PingSystemComponent = Obj("UWEPingSystemComponent", ActivePings=TArray(pings))
+tick(40)
+check(not shown(signal_icons("DA_BeaconPing")) and not shown(signal_icons("DA_VehiclePing")),
+      "a signal hidden in the game later and a removed one disappear")
+lua.execute('require("config").Signals.ShowStorySignals = true')
+tick(40)
+check(len(shown(signal_icons("game/DA_LifepodPing"))) == 1 and len(shown(signal_icons("game/DA_SignalPing"))) == 1,
+      "ShowStorySignals draws the story signals too")
+lua.execute('require("config").Signals.ShowStorySignals = false')
+lua.execute('require("config").Signals.GameIcons = false')
+hooks["LoadMap"]()
+tick(40)
+canvas = layers2.children[-1]
+content2 = canvas.children[2].children[1]
+check(shown(signal_icons("assets/signals/chassis_glyph.png")) and not shown(signal_icons("game/")),
+      "GameIcons = false draws the mod's own icons")
+lua.execute('require("config").Signals.GameIcons = true')
 
 errors = [l for l in log_lines if "[Error]" in l or "[Warning]" in l]
 check(not errors, "no errors or warnings logged" + ("".join("\n    " + e.strip() for e in errors)))
